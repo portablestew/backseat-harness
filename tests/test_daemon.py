@@ -281,6 +281,22 @@ def test_run_argv_forwards_debug_only_when_asked():
     assert loud[loud.index("--debug") + 1 :] == ["run", "slug"]
 
 
+def test_run_argv_ignores_a_backseat_harness_on_path(monkeypatch):
+    """The backgrounded run goes through this interpreter, never a PATH install."""
+    from backseat_harness.daemon import _run_argv
+
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda exe: "/fake/bin/backseat-harness" if exe == "backseat-harness" else None,
+    )
+
+    argv = _run_argv("C:/ws", "slug")
+
+    assert argv[:3] == [sys.executable, "-m", "backseat_harness.cli"]
+    assert "/fake/bin/backseat-harness" not in argv
+
+
 def test_daemon_run_debug_parses_in_both_positions():
     import backseat_harness.cli as cli
 
@@ -1150,10 +1166,6 @@ def test_a_spawned_run_gets_its_own_session_or_process_group(
     # Both branches run on any host: the Windows flag is faked, since
     # subprocess only defines it on win32, and sys.platform picks the branch.
     monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
-    # Pin the exe lookup before faking the platform: shutil.which branches on
-    # sys.platform itself and, faked to win32 on a POSIX host, calls into the
-    # Windows-only _winapi.
-    monkeypatch.setattr(shutil, "which", lambda exe: None)
     monkeypatch.setattr(sys, "platform", platform)
     ws = _register(workspace)
 

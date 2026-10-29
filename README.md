@@ -125,6 +125,8 @@ backseat-harness daemon status|restart|stop
 backseat-harness daemon install --uninstall
 ```
 
+The service captures your `PATH` at install time, so a provider CLI installed after `daemon install` is not found by the daemon until you re-run `backseat-harness daemon install`.
+
 Daemon output goes to `~/.backseat/daemon.log`; `daemon run --web` serves the web interface from the same process.
 
 ## Development
