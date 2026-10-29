@@ -27,6 +27,8 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
+from backseat_harness.spawn import cli_argv
+
 
 def display_name(path: str | Path) -> str:
     """Trailing directory name for the workspace card (V4 bold line)."""
@@ -93,13 +95,15 @@ def register_workspace(path: str | Path, timeout_s: float = 30.0) -> tuple[bool,
     target = str(path)
     try:
         proc = subprocess.run(
-            ["backseat-harness", "register-workspace", target],
+            cli_argv("register-workspace", target),
             capture_output=True,
             text=True,
             timeout=timeout_s,
         )
-    except FileNotFoundError:
-        return False, "backseat-harness executable not found on PATH"
+    except OSError as exc:
+        # The interpreter path itself can be missing or unrunnable, not just
+        # a PATH miss; keep this a reported failure, not an HTTP 500.
+        return False, f"could not launch the harness CLI: {exc}"
     except subprocess.TimeoutExpired:
         return False, f"register-workspace timed out after {timeout_s:g}s"
     out = (proc.stdout or "").strip()

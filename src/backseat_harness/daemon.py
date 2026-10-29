@@ -58,7 +58,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -70,6 +69,7 @@ from backseat_harness import config, db, exitwatch, jobs, storage
 from backseat_harness.config import TaskPaths
 from backseat_harness.models import TaskStatus
 from backseat_harness.scheduler import FILE_POLL_S, Scheduler
+from backseat_harness.spawn import cli_argv
 
 #: Discovery cadence, and the default gap between workspace check-ins
 #: (goal:31 "now + 30 minutes", goal:52 "now + 30 minutes").
@@ -271,18 +271,15 @@ def _live_pids(workspace: str) -> list[tuple[int, float | None]]:
 
 
 def _run_argv(workspace: str, slug: str, *, debug: bool = False) -> list[str]:
-    """argv for the backgrounded run: the console script when it is on PATH,
-    else the very same CLI through the current interpreter.
+    """argv for the backgrounded run, launched through :func:`cli_argv`.
 
     ``debug`` forwards this daemon's own --debug: with it, the lane's
     daemon.log carries the per-step timing lines, so a run that dies
     between two steps shows exactly which step it was in rather than only
     the last iteration header.
     """
-    exe = shutil.which("backseat-harness")
-    base = [exe] if exe else [sys.executable, "-m", "backseat_harness.cli"]
     flags = ["--debug"] if debug else []
-    return [*base, "-C", workspace, *flags, "run", slug]
+    return cli_argv("-C", workspace, *flags, "run", slug)
 
 
 def _detach_kwargs() -> dict:

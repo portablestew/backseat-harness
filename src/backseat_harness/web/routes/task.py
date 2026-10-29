@@ -7,13 +7,13 @@ Unknown ws_id or slug returns 404.
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
+from backseat_harness.spawn import cli_argv
 from backseat_harness.web.services import task as task_service
 
 router = APIRouter()
@@ -37,8 +37,8 @@ def _resolve_or_404(ws_id: int) -> Path | None:
 
 
 def _build_takeover_command(ws_path: Path, slug: str) -> list[str]:
-    """Build the takeover command: python -m backseat_harness.cli -C <ws> takeover <slug>."""
-    return [sys.executable, "-m", "backseat_harness.cli", "-C", str(ws_path), "takeover", slug]
+    """Build the takeover command: ``cli_argv`` for ``-C <ws> takeover <slug>``."""
+    return cli_argv("-C", str(ws_path), "takeover", slug)
 
 
 @router.get("/ws/{ws_id}/tasks/{slug}", response_class=HTMLResponse)

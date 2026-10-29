@@ -25,6 +25,18 @@ from typing import NamedTuple
 
 from backseat_harness.providers.base import Provider, ProviderError, SpawnSpec, TurnResult
 
+
+def cli_argv(*args: str) -> list[str]:
+    """argv that runs this package's CLI with ``args`` through the current interpreter.
+
+    Every place the harness launches itself goes through here, so the child is
+    the same code under the same interpreter as the parent. Never launch the
+    bare ``backseat-harness`` name: PATH lookup can find a different install,
+    or none, and the child then runs code the parent did not.
+    """
+    return [sys.executable, "-m", "backseat_harness.cli", *args]
+
+
 #: One grace budget, started the moment the deadline fires, covering every
 #: teardown step that follows -- the tree kill, the final drain, and the pipe
 #: close. Short on purpose, and shared rather than per step: the deadline is

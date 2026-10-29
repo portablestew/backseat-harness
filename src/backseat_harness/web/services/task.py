@@ -40,6 +40,7 @@ from backseat_harness.config import (
 )
 from backseat_harness.models import TaskStatus
 from backseat_harness.providers import get_provider
+from backseat_harness.spawn import cli_argv
 
 
 def create_task(workspace: Path | str, name: str, goal: str) -> str:
@@ -575,9 +576,8 @@ def run_task_detached(
 
     ws_path = Path(workspace).expanduser().resolve()
 
-    # Build the command: python -m backseat_harness.cli run <slug> [brief]
-    # Using -m so it uses the same interpreter as the web server
-    cmd = [sys.executable, "-m", "backseat_harness.cli", "-C", str(ws_path), "run", slug]
+    # Same interpreter as the web server, via cli_argv
+    cmd = cli_argv("-C", str(ws_path), "run", slug)
     if interrupt:
         cmd.append("--interrupt")
     if brief:
@@ -620,17 +620,7 @@ def generate_task_detached(workspace: Path | str, source_key: str, staging_name:
     import sys
 
     ws_path = Path(workspace).expanduser().resolve()
-    cmd = [
-        sys.executable,
-        "-m",
-        "backseat_harness.cli",
-        "-C",
-        str(ws_path),
-        "generate-task",
-        source_key,
-        "--staging",
-        staging_name,
-    ]
+    cmd = cli_argv("-C", str(ws_path), "generate-task", source_key, "--staging", staging_name)
     if sys.platform == "win32":
         return subprocess.Popen(
             cmd,
