@@ -35,8 +35,11 @@ RETRY_ATTEMPTS = 3
 RETRY_DELAY_S = 1.0
 
 
-def atomic_write(path: Path, text: str) -> None:
+def atomic_write(path: Path, text: str | bytes) -> None:
     """Write ``text`` to ``path``, retrying a Windows-contended replace.
+
+    ``bytes`` are written verbatim, so a restore of prior file content is
+    byte-exact; ``str`` keeps the text-mode write it always had.
 
     Exhausting the attempts re-raises the original error. A write that cannot
     land is reported, never swallowed: losing one silently would leave the lane
@@ -47,8 +50,12 @@ def atomic_write(path: Path, text: str) -> None:
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(text)
+            if isinstance(text, bytes):
+                with os.fdopen(fd, "wb") as f:
+                    f.write(text)
+            else:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(text)
             os.replace(tmp, path)
             return
         except OSError as exc:

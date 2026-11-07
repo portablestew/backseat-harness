@@ -22,6 +22,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from backseat_harness import capture as capture_mod
@@ -172,6 +173,40 @@ def _switch_decision(binding: Binding, config: Config) -> SwitchDecision:
     return SwitchDecision(owner=owner, switching=switching, effective=config.provider or owner)
 
 
+# The operator boundary guard. The harness is the only writer of these three
+# files; an operator call that changes their bytes is undone and re-asked.
+_GUARD_LABEL = "a write to harness-owned files"
+_GUARD_COMPLAINT = "Harness-owned files cannot be modified. Use checklist_update instead."
+
+
+def _guarded_files(paths: TaskPaths) -> tuple[Path, ...]:
+    return (paths.checklist, paths.state, paths.binding)
+
+
+def _snapshot_guarded(paths: TaskPaths) -> dict[Path, bytes | None]:
+    """Byte-exact content of the guarded files before a call; None when absent."""
+    return {p: p.read_bytes() if p.exists() else None for p in _guarded_files(paths)}
+
+
+def _restore_guarded(paths: TaskPaths, before: dict[Path, bytes | None]) -> list[str]:
+    """Put back any guarded file the call changed; return the names it changed.
+
+    A file the call created is removed, a file it rewrote or deleted gets its
+    prior bytes back, and an untouched file is left alone.
+    """
+    touched: list[str] = []
+    for path, prior in before.items():
+        now = path.read_bytes() if path.exists() else None
+        if now == prior:
+            continue
+        if prior is None:
+            path.unlink(missing_ok=True)
+        else:
+            storage.atomic_write(path, prior)
+        touched.append(path.name)
+    return touched
+
+
 def run_task(
     slug: str,
     config: Config,
@@ -290,11 +325,25 @@ def run_task(
                 f"calling operator (attempt {attempts}/{budget}, "
                 f"{config.operator.timeout_s}s ceiling)"
             )
+            guarded = _snapshot_guarded(paths)
             text = operator_invoker(prompt)
+            # Restored before anything below can fail, so a log that cannot be
+            # rewritten cannot leave an operator write on disk.
+            touched = _restore_guarded(paths, guarded)
             logs.redact_file(op_log, binding.root_uuid)
             logs.set_current(None)
-            verdict = op.parse_verdict(text)
-            if verdict is None:
+            if touched:
+                print(
+                    f"[warn] task: operator modified {', '.join(touched)}; "
+                    "prior state restored",
+                    file=sys.stderr,
+                )
+            verdict = None if touched else op.parse_verdict(text)
+            if touched:
+                # A strike is a write, not a reply: the verdict is not accepted,
+                # and the reply text is not examined for a second complaint.
+                complaints.append((_GUARD_LABEL, _GUARD_COMPLAINT))
+            elif verdict is None:
                 # Three faults, three corrections. An empty reply licenses the
                 # timeout story only when the call actually timed out: the flag
                 # rides the reply from the layer that killed it, while an empty

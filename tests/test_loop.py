@@ -2231,6 +2231,242 @@ def test_non_string_slot_in_verdict_is_bad_and_strips(config, task):
     assert {k: v for k, v in step.items() if k != "updated_at"} == {"status": "done"}
 
 
+# --- Operator boundary guard: harness-owned task files (docs/2-plan.md §4) ---
+
+#: Invalid JSON with the incident's shape: an unescaped quote inside a string.
+_CORRUPT_CHECKLIST = '{"steps": {"s1": {"evidence": "the "fix" landed"}}}'
+#: Valid JSON that differs from any state the harness writes: the D1 discriminator.
+_VALID_STATE_REWRITE = json.dumps({
+    "v": 2, "slug": "demo", "status": "continue", "iteration": 99,
+    "generation": 1, "updated_at": 0.0, "reason": "",
+})
+#: A checklist the operator may try to plant; it must never reach disk.
+_GHOST_CHECKLIST = json.dumps({
+    "steps": {"ghost": {"title": "GHOST-V5", "status": "done"}}, "remarks": [],
+})
+
+
+def _done() -> str:
+    return '{"verdict":"done"}'
+
+
+def test_corrupt_checklist_write_is_restored_struck_and_reasked(config, task, capsys):
+    """V1: an invalid write to checklist.json is undone before the parse, the
+    verdict it came with is not accepted, and the re-ask sees the prior bytes."""
+    slug, paths = task
+    before = paths.checklist.read_bytes()
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(_CORRUPT_CHECKLIST)
+    prompts: list[str] = []
+    retry_bytes: list[bytes] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            paths.checklist.write_text(_CORRUPT_CHECKLIST, encoding="utf-8")
+            return '{"verdict":"continue","next_prompt":"STRIKE-V1","notes":"STRIKE-V1"}'
+        retry_bytes.append(paths.checklist.read_bytes())
+        return _done()
+
+    result = run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, operator_invoker,
+        first_prompt="go",
+    )
+
+    assert result.status is TaskStatus.COMPLETE
+    assert len(prompts) == 2
+    assert retry_bytes[0] == before  # restored byte-exact before the re-ask
+    assert prompts[1].startswith(prompts[0] + "\n\n")
+    assert "Harness-owned files cannot be modified. Use checklist_update instead." in prompts[1]
+    err = capsys.readouterr().err
+    assert "[warn] task: operator modified checklist.json; prior state restored" in err
+    assert "operator attempt 1/3 was a write to harness-owned files; retrying" in err
+    # The struck verdict never reached the ledger; only the accepted retry did.
+    assert "STRIKE-V1" not in paths.ledger.read_text(encoding="utf-8")
+    assert json.loads(paths.checklist.read_text(encoding="utf-8"))["steps"] == {}
+
+
+def test_valid_but_different_state_write_is_struck_too(config, task):
+    """V2 (D1): a write that parses as valid JSON is still a strike. The trigger
+    is the content change, not the parse, so enforcement does not depend on it."""
+    slug, paths = task
+    prompts: list[str] = []
+    before: dict[str, bytes] = {}
+    retry_bytes: list[bytes] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return '{"verdict":"continue","next_prompt":"step 2"}'
+        if len(prompts) == 2:
+            before["state"] = paths.state.read_bytes()
+            paths.state.write_text(_VALID_STATE_REWRITE, encoding="utf-8")
+            return '{"verdict":"continue","next_prompt":"STRIKE-V2"}'
+        retry_bytes.append(paths.state.read_bytes())
+        return _done()
+
+    result = run_task(slug, config, FakeProvider(), _managed_runner_ok, operator_invoker)
+
+    assert json.loads(_VALID_STATE_REWRITE)["iteration"] == 99  # valid, different
+    assert result.status is TaskStatus.COMPLETE
+    assert len(prompts) == 3
+    assert retry_bytes[0] == before["state"]
+    assert "Harness-owned files cannot be modified. Use checklist_update instead." in prompts[2]
+    assert prompts[2].startswith(prompts[1] + "\n\n")
+    assert "STRIKE-V2" not in paths.ledger.read_text(encoding="utf-8")
+
+
+def test_untouched_files_leave_the_operator_flow_unchanged(config, task, capsys):
+    """V3 (Requirement 4): a call that touches no guarded file is made once, its
+    prompt carries no guard text, and the verdict flow is what it was before."""
+    slug, paths = task
+    prompts: list[str] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        return _done()
+
+    result = run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, operator_invoker,
+        first_prompt="go",
+    )
+
+    assert result.status is TaskStatus.COMPLETE
+    assert len(prompts) == 1
+    assert "Harness-owned files cannot be modified" not in prompts[0]
+    err = capsys.readouterr().err
+    assert "operator modified" not in err
+    assert "operator attempt" not in err
+    assert len(paths.ledger.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_a_fresh_lane_file_the_call_created_is_removed_before_the_reask(config, task):
+    """V4 (§5.3): on a fresh lane state.json does not exist. A call that creates it
+    is undone by removing it, so the re-ask runs with it absent."""
+    slug, paths = task
+    assert not paths.state.exists()
+    assert not paths.binding.exists()
+    prompts: list[str] = []
+    absent_on_retry: list[bool] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            paths.state.write_text(_VALID_STATE_REWRITE, encoding="utf-8")
+            return '{"verdict":"continue","next_prompt":"STRIKE-V4"}'
+        absent_on_retry.append(paths.state.exists())
+        return _done()
+
+    result = run_task(slug, config, FakeProvider(), _managed_runner_ok, operator_invoker)
+
+    assert result.status is TaskStatus.COMPLETE
+    assert absent_on_retry == [False]  # removed, not left for the retry to see
+    assert len(prompts) == 2
+    assert "Harness-owned files cannot be modified. Use checklist_update instead." in prompts[1]
+    # Recreated only by the harness's own _persist of the accepted verdict, which
+    # leaves the plan-phase iteration at 0 where the plant says 99.
+    assert json.loads(paths.state.read_text(encoding="utf-8"))["iteration"] == 0
+
+
+def test_a_guarded_file_the_call_deleted_is_restored(config, task):
+    """Present -> absent: a call that deletes binding.json is undone with its
+    prior bytes, the same comparison as a rewrite."""
+    slug, paths = task
+    prompts: list[str] = []
+    before: dict[str, bytes] = {}
+    retry_bytes: list[bytes] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return '{"verdict":"continue","next_prompt":"step 2"}'
+        if len(prompts) == 2:
+            before["binding"] = paths.binding.read_bytes()
+            paths.binding.unlink()
+            return '{"verdict":"continue","next_prompt":"STRIKE-V4B"}'
+        retry_bytes.append(paths.binding.read_bytes())
+        return _done()
+
+    result = run_task(slug, config, FakeProvider(), _managed_runner_ok, operator_invoker)
+
+    assert result.status is TaskStatus.COMPLETE
+    assert len(prompts) == 3
+    assert retry_bytes[0] == before["binding"]
+    assert "Harness-owned files cannot be modified. Use checklist_update instead." in prompts[2]
+
+
+def test_strikes_spend_the_budget_and_land_on_the_problem_path(config, task, capsys):
+    """V5: every attempt writes a guarded file, so the whole budget is spent on
+    strikes. The run takes the existing synthesized-PROBLEM path, and no attempt's
+    verdict or planted content reaches disk."""
+    from dataclasses import replace
+
+    slug, paths = task
+    config = replace(config, max_iterations=1)
+    before = paths.checklist.read_bytes()
+    prompts: list[str] = []
+    restored: list[bool] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        restored.append(paths.checklist.read_bytes() == before)
+        paths.checklist.write_text(_GHOST_CHECKLIST, encoding="utf-8")
+        return _done()
+
+    result = run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, operator_invoker,
+        first_prompt="go",
+    )
+
+    assert result.status is TaskStatus.CONTINUE
+    assert "max_iterations" in result.reason
+    assert len(prompts) == 3  # the whole default budget
+    assert restored == [True, True, True]  # each strike restored before the next attempt
+    assert prompts[2].count(
+        "Harness-owned files cannot be modified. Use checklist_update instead."
+    ) == 2  # complaints accumulate, as with every other fault
+    ledger = paths.ledger.read_text(encoding="utf-8")
+    assert "operator produced no parsable verdict on 3 attempt(s)" in ledger
+    assert "a write to harness-owned files" in ledger
+    # The last strike's write was restored too, so no planted step is merged in.
+    assert "GHOST-V5" not in paths.checklist.read_text(encoding="utf-8")
+    assert json.loads(paths.checklist.read_text(encoding="utf-8"))["steps"] == {}
+    assert "operator attempt 3/3" not in capsys.readouterr().err
+
+
+def test_a_failed_log_redaction_cannot_leave_an_operator_write_on_disk(
+    config, task, monkeypatch
+):
+    """F1: the restore runs before the log rewrite, so a log that cannot be
+    rewritten ends the run with the prior bytes back on disk, not the write."""
+    slug, paths = task
+    before = paths.checklist.read_bytes()
+    wrote: list[bool] = []
+
+    def operator_invoker(prompt: str) -> str:
+        paths.checklist.write_text(_CORRUPT_CHECKLIST, encoding="utf-8")
+        wrote.append(True)
+        return _done()
+
+    real_redact = logs_mod.redact_file
+
+    def locked_operator_log(path, root_uuid):
+        if "operator" in path.name:
+            raise OSError("log is held open by another process")
+        real_redact(path, root_uuid)
+
+    monkeypatch.setattr(logs_mod, "redact_file", locked_operator_log)
+
+    with pytest.raises(OSError, match="held open"):
+        run_task(
+            slug, config, FakeProvider(), _managed_runner_ok, operator_invoker,
+            first_prompt="go",
+        )
+
+    assert wrote == [True]  # the illicit write really happened
+    assert paths.checklist.read_bytes() == before
+
+
 def _models(config, models):
     from dataclasses import replace
 
