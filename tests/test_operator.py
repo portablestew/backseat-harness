@@ -136,6 +136,33 @@ def test_model_slots_rendered_with_default_binding_bullet():
     assert "name `default` only when" in prompt
 
 
+def test_model_slots_note_names_the_deciding_step():
+    from backseat_harness.checklist import Checklist
+
+    checklist = Checklist(
+        steps={"1": {
+            "title": "T", "status": "active", "model": "thinker",
+            "updated_at": 1_700_000_000.0,
+        }},
+        remarks=[],
+    )
+    inputs = ReviewInputs(
+        goal_prompt="Goal", checklist=checklist, managed_fork="fork",
+        outcome=_outcome(), iteration=1,
+        model_slots=("default", "thinker"),
+    )
+    prompt = build_prompt(inputs)
+    assert "the most recently updated one's `model` drives the turn" in prompt
+    assert "updated_at" not in prompt
+    assert "1700000000" not in prompt
+
+    bare = ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(), managed_fork="fork",
+        outcome=_outcome(), iteration=1,
+    )
+    assert "most recently updated one" not in build_prompt(bare)
+
+
 def test_model_slots_configured_key_skips_default_duplicate():
     inputs = ReviewInputs(
         goal_prompt="Goal", checklist=Checklist(), managed_fork="fork",

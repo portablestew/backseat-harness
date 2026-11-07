@@ -994,14 +994,14 @@ def test_model_fallback_chain_default_slot_then_config_model(config, task):
     assert seen == [()]
 
 
-def test_multi_active_disagreement_picks_first_and_warns(config, task, capsys):
+def test_multi_active_disagreement_picks_newest_and_warns(config, task, capsys):
     from dataclasses import replace
 
     slug, paths = task
     paths.checklist.write_text(json.dumps({
         "steps": {
-            "s1": {"status": "active", "model": "first-slot"},
-            "s2": {"status": "active", "model": "second-slot"},
+            "s1": {"status": "active", "model": "first-slot", "updated_at": 100.0},
+            "s2": {"status": "active", "model": "second-slot", "updated_at": 200.0},
         },
         "remarks": [],
     }), encoding="utf-8")
@@ -1016,11 +1016,137 @@ def test_multi_active_disagreement_picks_first_and_warns(config, task, capsys):
         slug, config, FakeProvider(), _spec_logger(seen),
         lambda p: '{"verdict":"done"}', first_prompt="go",
     )
-    # First active in insertion order wins.
-    assert seen == [("--model", "first-model")]
+    # The newer s2 decides the turn, not the first step in insertion order.
+    assert seen == [("--model", "second-model")]
     err = capsys.readouterr().err
     assert "s1: 'first-slot'" in err and "s2: 'second-slot'" in err
     assert "disagree" in err
+    note = _disagreement(("s1", "first-slot"), ("s2", "second-slot"))
+    assert f"[warn] task: {note}" in err
+
+
+def test_multi_active_tie_picks_the_later_step(config, task, capsys):
+    from dataclasses import replace
+
+    slug, paths = task
+    paths.checklist.write_text(json.dumps({
+        "steps": {
+            "s1": {"status": "active", "model": "first-slot", "updated_at": 100.0},
+            "s2": {"status": "active", "model": "second-slot", "updated_at": 100.0},
+        },
+        "remarks": [],
+    }), encoding="utf-8")
+    config = replace(
+        config,
+        model="cfg-model",
+        models={"first-slot": "first-model", "second-slot": "second-model"},
+    )
+    seen: list[tuple] = []
+
+    run_task(
+        slug, config, FakeProvider(), _spec_logger(seen),
+        lambda p: '{"verdict":"done"}', first_prompt="go",
+    )
+    # Equal stamps: the step later in insertion order decides.
+    assert seen == [("--model", "second-model")]
+    note = _disagreement(("s1", "first-slot"), ("s2", "second-slot"))
+    assert f"[warn] task: {note}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [{}, {"updated_at": None}, {"updated_at": "oops"}, {"updated_at": "100.0"}],
+    ids=["absent", "null", "string", "numeric-string"],
+)
+def test_missing_or_non_numeric_stamp_sorts_oldest(config, task, stamp):
+    from dataclasses import replace
+
+    slug, paths = task
+    paths.checklist.write_text(json.dumps({
+        "steps": {
+            "s1": {"status": "active", "model": "fast", "updated_at": 500.0},
+            "s2": {"status": "active", "model": "slow", **stamp},
+        },
+        "remarks": [],
+    }), encoding="utf-8")
+    config = replace(config, models={"fast": "fast-model", "slow": "slow-model"})
+    seen: list[tuple] = []
+
+    run_task(
+        slug, config, FakeProvider(), _spec_logger(seen),
+        lambda p: '{"verdict":"done"}', first_prompt="go",
+    )
+    # The stamped step is newer than the unstamped one, so it still decides.
+    assert seen == [("--model", "fast-model")]
+
+
+def test_stampless_actives_pick_the_last_in_insertion_order(config, task, capsys):
+    from dataclasses import replace
+
+    slug, paths = task
+    paths.checklist.write_text(json.dumps({
+        "steps": {
+            "s1": {"status": "active", "model": "fast"},
+            "s2": {"status": "active", "model": "slow"},
+        },
+        "remarks": [],
+    }), encoding="utf-8")
+    config = replace(config, models={"fast": "fast-model", "slow": "slow-model"})
+    seen: list[tuple] = []
+
+    run_task(
+        slug, config, FakeProvider(), _spec_logger(seen),
+        lambda p: '{"verdict":"done"}', first_prompt="go",
+    )
+    # Every stamp is oldest, so the tie goes to the later step.
+    assert seen == [("--model", "slow-model")]
+
+
+def test_active_steps_without_model_run_the_default_binding(config, task, capsys):
+    from dataclasses import replace
+
+    slug, paths = task
+    paths.checklist.write_text(json.dumps({
+        "steps": {
+            "s1": {"status": "active", "updated_at": 100.0},
+            "s2": {"status": "active", "updated_at": 200.0},
+        },
+        "remarks": [],
+    }), encoding="utf-8")
+    config = replace(config, model="cfg-model", models={"fast": "fast-model"})
+    seen: list[tuple] = []
+
+    run_task(
+        slug, config, FakeProvider(), _spec_logger(seen),
+        lambda p: '{"verdict":"done"}', first_prompt="go",
+    )
+    assert seen == [("--model", "cfg-model")]
+    assert "disagree" not in capsys.readouterr().err
+
+
+def test_newest_active_step_decides_outright_even_without_model(config, task, capsys):
+    """Settled mixed case (docs/1-research.md §0): the newest active step names no
+    slot, so the default model runs even though an older active step names one."""
+    from dataclasses import replace
+
+    slug, paths = task
+    paths.checklist.write_text(json.dumps({
+        "steps": {
+            "s1": {"status": "active", "model": "fast", "updated_at": 100.0},
+            "s2": {"status": "active", "updated_at": 200.0},
+        },
+        "remarks": [],
+    }), encoding="utf-8")
+    config = replace(config, model="cfg-model", models={"fast": "fast-model"})
+    seen: list[tuple] = []
+
+    run_task(
+        slug, config, FakeProvider(), _spec_logger(seen),
+        lambda p: '{"verdict":"done"}', first_prompt="go",
+    )
+    assert seen == [("--model", "cfg-model")]
+    note = _disagreement(("s1", "fast"), ("s2", None))
+    assert f"[warn] task: {note}" in capsys.readouterr().err
 
 
 def test_agreeing_multi_active_runs_that_slot_without_warning(
@@ -1054,23 +1180,23 @@ def _disagreement(*pairs: tuple[str, str | None]) -> str:
     """The exact sentence the loop composes for these active-step pairs."""
     detail = ", ".join(f"{sid}: {model!r}" for sid, model in pairs)
     return (
-        f"active steps disagree on a model slot ({detail}); using the first "
-        "active step's slot for this turn"
+        f"active steps disagree on a model slot ({detail}); using the most "
+        "recently updated active step's slot for this turn"
     )
 
 
 def test_disagreement_reaches_the_operator_prompt(config, task, capsys):
     """Two active steps naming different slots warn on stderr AND in the
-    operator prompt. The deterministic first-active pick is the harness's
-    tie-break, not an answer: the operator is the only party who can resolve
-    the ambiguity, which is what plan §4 asked for."""
+    operator prompt. The newest active step decides the turn, and the operator
+    is the only party who can resolve the ambiguity, which is what plan §4
+    asked for."""
     from dataclasses import replace
 
     slug, paths = task
     paths.checklist.write_text(json.dumps({
         "steps": {
-            "s1": {"status": "active", "model": "fast"},
-            "s2": {"status": "active", "model": "slow"},
+            "s1": {"status": "active", "model": "fast", "updated_at": 100.0},
+            "s2": {"status": "active", "model": "slow", "updated_at": 200.0},
         },
         "remarks": [],
     }), encoding="utf-8")
@@ -1090,10 +1216,9 @@ def test_disagreement_reaches_the_operator_prompt(config, task, capsys):
         lambda p: (prompts.append(p), next(responses))[1],
         first_prompt="go",
     )
-    # First active still wins the turn, unchanged.
-    assert seen == [("--model", "fast-model"), ("--model", "fast-model")]
+    # The newer s2 decides both turns while the two steps still disagree.
+    assert seen == [("--model", "slow-model"), ("--model", "slow-model")]
     note = _disagreement(("s1", "fast"), ("s2", "slow"))
-    # stderr is byte-for-byte what it was before the fix.
     assert f"[warn] task: {note}" in capsys.readouterr().err
     # And every turn until the checklist agrees -- not one-shot.
     assert len(prompts) == 2
@@ -1139,8 +1264,8 @@ def test_bad_slot_and_disagreement_both_reach_the_prompt(config, task, capsys):
     slug, paths = task
     paths.checklist.write_text(json.dumps({
         "steps": {
-            "s1": {"status": "active", "model": "ghost"},
-            "s2": {"status": "active", "model": "fast"},
+            "s1": {"status": "active", "model": "ghost", "updated_at": 200.0},
+            "s2": {"status": "active", "model": "fast", "updated_at": 100.0},
         },
         "remarks": [],
     }), encoding="utf-8")

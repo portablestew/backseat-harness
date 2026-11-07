@@ -246,7 +246,8 @@ def _model_slots_section(inputs: ReviewInputs) -> str:
             "\n## Model slots\n"
             "Set `model` on every step to the model slot that matches its work "
             "type; name `default` only when no other model slot is a similar "
-            "match.\n"
+            "match. When several steps are active at once, the most recently "
+            "updated one's `model` drives the turn.\n"
             "- `default`\n"
             f"{names}\n"
         )

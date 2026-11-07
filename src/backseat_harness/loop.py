@@ -659,14 +659,23 @@ def _default_binding(config: Config) -> tuple[str | None, str | None]:
     return config.model, warning
 
 
+def _stamp_rank(step: dict[str, Any]) -> float:
+    """A step's ``updated_at`` as a sort key; anything but a number sorts oldest."""
+    stamp = step.get("updated_at")
+    if isinstance(stamp, (int, float)):
+        return float(stamp)
+    return float("-inf")
+
+
 def _resolve_turn_model(
     checklist: checklist_mod.Checklist, config: Config
 ) -> tuple[str | None, tuple[str, str] | None, str | None]:
     """Resolve the concrete model for one managed turn (docs 2-plan §3/§5b/§7).
 
-    The active step(s) drive the slot. Exactly one active step names the slot
-    that resolves through ``[models]``; several active steps that disagree fall
-    back to the first in insertion order, warned about; none active — or a step
+    The active step(s) drive the slot. The most recently updated active step
+    decides: the newest ``updated_at`` wins, a tie goes to the later step in
+    insertion order, and a missing or non-numeric stamp counts as oldest. Several
+    active steps that disagree are warned about. None active — or a deciding step
     whose ``model`` is missing, null, or not a string — resolves to the default
     binding (see ``_default_binding``). Recomputed by the caller every turn from
     a fresh disk read, since the operator rewrites the checklist between turns,
@@ -700,18 +709,19 @@ def _resolve_turn_model(
         model, note = _default_binding(config)
         return model, None, note
 
-    sid, step = active[0]
+    newest = max(range(len(active)), key=lambda i: (_stamp_rank(active[i][1]), i))
+    sid, step = active[newest]
 
     if len(active) > 1 and len({step.get("model") for _, step in active}) > 1:
         detail = ", ".join(f"{s}: {s_step.get('model')!r}" for s, s_step in active)
         # Plan §4 asks for this "noted in the next operator prompt … so the
         # operator can fix it", and the operator is the only party who can: the
-        # deterministic first-active pick is the harness's tie-break, not an
+        # deterministic newest-active pick is the harness's tie-break, not an
         # answer. Collected before the step's own checks so a turn that is both
         # ambiguous and bad-slot reports both rather than the last one wins.
         warning = (
-            f"active steps disagree on a model slot ({detail}); using the first "
-            "active step's slot for this turn"
+            f"active steps disagree on a model slot ({detail}); using the most "
+            "recently updated active step's slot for this turn"
         )
         print(f"[warn] task: {warning}", file=sys.stderr)
         warnings.append(warning)
