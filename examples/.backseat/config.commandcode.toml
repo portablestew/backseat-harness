@@ -1,0 +1,9 @@
+# Example minimal config to use the Command Code `cmdc` CLI provider
+[manager]
+provider = "commandcode"
+model = "xiaomi/mimo-v2.6-pro"
+
+[models]
+default = "deepseek/deepseek-v4.1-flash"
+planning = "deepseek/deepseek-v4-pro"
+coding = "z-ai/glm-5.3-flash"

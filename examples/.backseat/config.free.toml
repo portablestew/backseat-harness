@@ -4,5 +4,5 @@ provider = "opencode"
 model = "opencode/mimo-v2.6-flash-free"
 
 [models]
-default = "deepseek-v4.1-flash-free"
+default = "opencode/deepseek-v4.1-flash-free"
 planning = "opencode/glm-5.3-flash-free"
