@@ -91,8 +91,10 @@ provider = "claude"
 # model = "opencode/mimo-v2.6-flash-free"  # optional; unset, the provider CLI's default
 # agent = "my-manager"  # optional named agent; [operator] inherits it when unset
 
-# Hard ceiling for the whole generation run, reviewer rounds included. Default: 1800.
-timeout_s = 1800
+# Hard ceiling for the whole generation run, reviewer rounds included. Each round
+# is a fresh reviewer subagent, which can take 5-12 minutes, so this must cover the
+# draft plus every allowed round. Default: 3600.
+timeout_s = 3600
 
 # Reviews the manager may run before it stops. It also stops early when a review
 # comes back clean. Default: 3.

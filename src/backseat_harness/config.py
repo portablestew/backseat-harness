@@ -45,9 +45,13 @@ DEFAULT_OPERATOR_TIMEOUT_S = 1800
 # harness's managed agent falls back to the operator (see _resolve_defaults). The whole run
 # is one manager call, which includes its reviewer subagent rounds, so the timeout
 # bounds the run. Review rounds are the reviews the prompt allows before the draft
-# is judged as it stands.
+# is judged as it stands. Each round is a fresh reviewer subagent, which routinely
+# takes 5-12 minutes on a long chat: a real run measured 751s and 401s for its
+# first two rounds, so 1800s cut it off partway through the third. The ceiling has
+# to cover the draft plus every allowed round, hence the same hour a managed turn
+# gets rather than the operator's tighter value.
 DEFAULT_MANAGER_PROVIDER = "opencode"
-DEFAULT_MANAGER_TIMEOUT_S = 1800
+DEFAULT_MANAGER_TIMEOUT_S = 3600
 DEFAULT_MANAGER_REVIEW_ROUNDS = 3
 
 # ~1MB transcript ~= 250-300k tokens: the preemptive compaction trigger.
