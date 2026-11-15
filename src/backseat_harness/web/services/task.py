@@ -41,6 +41,7 @@ from backseat_harness.config import (
 from backseat_harness.models import TaskStatus
 from backseat_harness.providers import get_provider
 from backseat_harness.spawn import cli_argv
+from backseat_harness.web.paths import resolve_inside
 
 
 def create_task(workspace: Path | str, name: str, goal: str) -> str:
@@ -437,6 +438,12 @@ class TaskDetail:
     #: The checklist step IDs whose status is ``active``, in checklist order;
     #: empty when no step is active, so the Status table shows no Active row.
     active_step_ids: list[str]
+    #: Per-step artifact entries for the evidence cell (D3, D14, review R12):
+    #: step ID -> ordered ``{"text": stored_string, "href_path": str | None}``.
+    #: ``href_path`` is the quoted workspace-relative path only when the stored
+    #: string resolves to an existing file inside the workspace; the template
+    #: adds the ``/ws/{ws_id}/files/`` prefix because ``ws_id`` is its to know.
+    step_artifacts: dict[str, list[dict]]
     #: Chat-viewer URL for the managed session itself (the live one), when the
     #: lane's binding records a native session id.
     managed_href: str | None = None
@@ -486,6 +493,33 @@ def _lane_uptime(ws_path: Path, slug: str, status: str) -> tuple[str, str]:
     if status == TaskStatus.CONTINUE.value:
         return "not running", "stalled"
     return "N/A", "neutral"
+
+
+def _step_artifacts(ws_path: Path, steps: dict) -> dict[str, list[dict]]:
+    """Artifact entries for the task page's evidence cells (D3, D14, D12).
+
+    Every stored string stays visible as ``text``; ``href_path`` is set only
+    when the string resolves to an existing file inside the workspace (C1's
+    containment, D14's render-time check), so a missing path, an outside path,
+    or a non-path string renders as plain text with no marker.
+    """
+    result: dict[str, list[dict]] = {}
+    for step_id, step in steps.items():
+        stored = step.get("artifacts")
+        if not isinstance(stored, list):
+            continue
+        entries = []
+        for text in stored:
+            if not isinstance(text, str):
+                continue
+            candidate = resolve_inside(ws_path, text)
+            href_path = None
+            if candidate is not None and candidate.is_file():
+                href_path = quote(text, safe="/")
+            entries.append({"text": text, "href_path": href_path})
+        if entries:
+            result[step_id] = entries
+    return result
 
 
 def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
@@ -559,6 +593,7 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
         uptime_tone=uptime_tone,
         user_brief=user_brief,
         active_step_ids=active_step_ids,
+        step_artifacts=_step_artifacts(ws_path, steps),
         managed_href=_managed_transcript_href(task_dir),
         operator_href=_operator_transcript_href(ws_path, slug, task_dir),
         manager_href=_manager_transcript_href(task_dir),

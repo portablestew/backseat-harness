@@ -79,6 +79,12 @@
     opacity: 0.5;
     cursor: not-allowed;
   }
+  /* Artifact bullets in the evidence cell: compact, so the list does not
+     stretch the row. */
+  .step-artifacts {
+    margin: 0.25rem 0 0;
+    padding-left: 1.1rem;
+  }
   /* Transcript links: a quiet debug footer on a hairline rule. Muted at rest,
      accent only under the pointer, so they stay visually below the content
      sections -- these are diagnostic artifacts, not page content. */
@@ -238,6 +244,10 @@
 
 <section>
   <h4>Checklist</h4>
+  {# D7: the automatic "raw" view of this lane's own directory, so the
+     checklist, ledger, docs and logs are one click away. Trailing slash: the
+     bare path is a 307 to the directory listing (review R6). #}
+  <p class="raw-link"><a href="/ws/{{ ws_id }}/files/.backseat/tasks/{{ task.slug }}/">Raw files</a> <small>checklist, ledger, docs, logs</small></p>
   {% if task.checklist %}
   <table class="data-table">
     <thead>
@@ -258,7 +268,20 @@
         <td>{{ step.get("title", "") }}</td>
         <td><span class="badge" data-status="{{ step.get('status', 'pending') }}">{{ step.get("status", "pending") }}</span></td>
         <td>{{ step.get("notes", "") }}</td>
-        <td>{{ step.get("evidence", "") }}</td>
+        <td>
+          {{ step.get("evidence", "") }}
+          {# D3/D14: every stored artifact stays visible as its own string; only
+             one that resolves to a file inside the workspace becomes an href.
+             Non-resolving entries are plain text -- no marker, no omission. #}
+          {% set artifacts = task.step_artifacts.get(step_id) %}
+          {% if artifacts %}
+          <ul class="step-artifacts">
+            {% for item in artifacts %}
+            <li>{% if item.href_path %}<a href="/ws/{{ ws_id }}/files/{{ item.href_path }}">{{ item.text }}</a>{% else %}{{ item.text }}{% endif %}</li>
+            {% endfor %}
+          </ul>
+          {% endif %}
+        </td>
         <td>{% if step.get("model") %}{{ step.get("model") }}{% else %}(default){% endif %}</td>
         <td><small>{% if step.get("updated_at") %}{{ step.get("updated_at") | format_datetime }}{% else %}—{% endif %}</small></td>
       </tr>

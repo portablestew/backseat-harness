@@ -5015,3 +5015,115 @@ def test_search_fork_redirect_carries_title(monkeypatch, tmp_path):
         == "/shell/abc123def456?from=%2Fchat%2Fkiro_ide%2Fsess_cur"
         "&label=Workspaces&title=fix+the+flaky+test+now"
     )
+
+
+# --- step 3e: artifacts in the evidence cell, raw lane link --------------------
+
+
+def _task_row_containing(html: str, needle: str) -> str:
+    """The checklist ``<tr>`` whose text contains ``needle``."""
+    start = html.rindex("<tr>", 0, html.index(needle))
+    return html[start : html.index("</tr>", start)]
+
+
+def test_task_page_artifacts_render_in_the_evidence_cell(workspace: Path):
+    """DoD 4 [D3, D14, D16]: a step's artifacts are a bulleted list in its
+    evidence cell; every stored string stays visible; only an entry resolving
+    to a real workspace file is an href; non-resolving entries (a missing path,
+    a non-path string) are plain text with no marker anywhere."""
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "artifacts-lane"
+    lane.mkdir(parents=True)
+    (lane / "goal.md").write_text("ship artifacts\n", encoding="utf-8")
+    (workspace / "report.md").write_text("# report\n", encoding="utf-8")
+    (lane / "checklist.json").write_text(
+        json.dumps(
+            {
+                "steps": {
+                    "1-done": {
+                        "title": "Done",
+                        "status": "done",
+                        "evidence": "build is green",
+                        "artifacts": [
+                            "report.md",
+                            "docs/absent.md",
+                            "https://example.com/report",
+                        ],
+                    }
+                },
+                "remarks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}/tasks/artifacts-lane")
+        assert page.status_code == 200, page.text
+        # (a) the href points at a file the route really serves.
+        assert client.get(f"/ws/{ws_id}/files/report.md").status_code == 200
+
+    row = _task_row_containing(page.text, "1-done")
+    # The evidence text is kept and the artifacts join it as a bullet list.
+    assert "build is green" in row
+    assert '<ul class="step-artifacts">' in row
+    # (a) valid file: visible text inside an href into the file route.
+    assert f'<a href="/ws/{ws_id}/files/report.md">report.md</a>' in row
+    # (b) non-resolving path: visible, plain, no href.
+    assert "<li>docs/absent.md</li>" in row
+    # (c) non-path string: visible, plain, no href.
+    assert "<li>https://example.com/report</li>" in row
+    # D3: no missing/invalid marker text anywhere in the row.
+    lowered = row.lower()
+    for word in ("missing", "invalid", "not found", "does not exist"):
+        assert word not in lowered
+
+
+def test_task_page_raw_link_opens_the_lane_directory(workspace: Path):
+    """DoD 5 [D7]: an automatic link on the task page to the lane's own
+    directory (trailing slash), landing on the directory view whose entries
+    are checklist, ledger, docs and logs."""
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "raw-lane"
+    lane.mkdir(parents=True)
+    (lane / "goal.md").write_text("raw view\n", encoding="utf-8")
+    (lane / "checklist.json").write_text(
+        '{"steps": {}, "remarks": []}', encoding="utf-8"
+    )
+    (lane / "ledger.jsonl").write_text("", encoding="utf-8")
+    (lane / "docs").mkdir()
+    (lane / "logs").mkdir()
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}/tasks/raw-lane")
+        assert page.status_code == 200, page.text
+        href = f"/ws/{ws_id}/files/.backseat/tasks/raw-lane/"
+        assert f'href="{href}"' in page.text
+
+        listing = client.get(href)
+        assert listing.status_code == 200
+        for name in ("checklist.json", "ledger.jsonl", "docs/", "logs/"):
+            assert f'href="{href}{name}"' in listing.text
+
+
+# --- step 3f: workspace page "files" link (S2) -------------------------------
+
+
+def test_workspace_page_links_to_the_file_route(workspace: Path):
+    """S2: the workspace page carries a 'files' link to the workspace file
+    route (trailing slash), and following it lands on the directory listing."""
+    ws_id = _register_workspace(workspace)
+    (workspace / "top.txt").write_text("top", encoding="utf-8")
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}")
+        assert page.status_code == 200, page.text
+        href = f"/ws/{ws_id}/files/"
+        assert (
+            f'<div class="chat-header-actions"><a class="btn" role="button" '
+            f'href="{href}" title="Browse workspace files">Files</a></div>'
+        ) in page.text
+
+        listing = client.get(href)
+        assert listing.status_code == 200
+        assert f'href="{href}top.txt"' in listing.text
