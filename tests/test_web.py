@@ -5087,6 +5087,54 @@ def test_task_page_artifacts_render_in_the_evidence_cell(workspace: Path):
         assert word not in lowered
 
 
+def test_artifact_markup_renders_as_its_literal_stored_string(workspace: Path):
+    """DoD 4 [D12/D16], review F3: a stored artifact containing HTML/script
+    text stays the literal stored string -- escaped and visible, never markup,
+    and never an href (the href prefix is fixed at task.html:280). The 3e
+    evidence-cell test only used benign strings; this pins the hostile ones."""
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "markup-lane"
+    lane.mkdir(parents=True)
+    (lane / "goal.md").write_text("markup\n", encoding="utf-8")
+    (lane / "checklist.json").write_text(
+        json.dumps(
+            {
+                "steps": {
+                    "1-markup": {
+                        "title": "Markup",
+                        "status": "done",
+                        "evidence": "escape check",
+                        "artifacts": [
+                            "<script>alert(1)</script>",
+                            '<img src=x onerror="alert(2)">',
+                            "javascript:alert(3)",
+                            "\"quoted\" & 'bold' <b>x</b>",
+                        ],
+                    }
+                },
+                "remarks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}/tasks/markup-lane")
+        assert page.status_code == 200, page.text
+
+    row = _task_row_containing(page.text, "1-markup")
+    # Every entry visible as its stored string (D16) in escaped form (D12
+    # checked it first, so none of these could ever become a link).
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in row
+    assert "&lt;img src=x onerror=&#34;alert(2)&#34;&gt;" in row
+    assert "<li>javascript:alert(3)</li>" in row
+    assert "&#34;quoted&#34; &amp; &#39;bold&#39; &lt;b&gt;x&lt;/b&gt;</li>" in row
+    # Nothing became markup inside the row, and the pseudo-scheme string
+    # became text, not a link.
+    for raw in ("<script>", "<img", "<b>", 'href="javascript:'):
+        assert raw not in row
+
+
 def test_task_page_raw_link_opens_the_lane_directory(workspace: Path):
     """DoD 5 [D7]: an automatic link on the task page to the lane's own
     directory (trailing slash), landing on the directory view whose entries

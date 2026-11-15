@@ -310,6 +310,82 @@ def test_neither_file_nor_directory_is_404(workspace: Path):
     assert _client().get(f"/ws/{ws_id}/files/dangling").status_code == 404
 
 
+# --- 5.1 review F3: pin the §3 escape shapes the suite did not yet name ---------
+
+_ENCODED_SHAPES = [
+    # Encoded separators: the URL layer must not hand the route a traversal.
+    "..%2foutside%2fsecret.txt",  # §3 row 3
+    "..%5coutside%5csecret.txt",  # §3 row 4
+    "%252e%252e/outside/secret.txt",  # §3 row 5
+    "..%252foutside%252fsecret.txt",  # §3 row 5b
+    # Trailing dot/space names: NTFS normalizes them, so a misspelled sibling
+    # must not open the real outside file. §3 rows 10-10d.
+    "../outside/secret.txt.",
+    "../outside/secret.txt%20",
+    "..%20/outside/secret.txt",
+    ".../outside/secret.txt",  # "..." is a plain name, not a traversal
+]
+
+
+@pytest.mark.parametrize("raw", _ENCODED_SHAPES)
+def test_encoded_and_trailing_shapes_stay_refused(
+    workspace: Path, tmp_path: Path, raw: str
+):
+    ws_id = _register(workspace)
+    outside = _escape_target(tmp_path)
+    (outside / "secret.txt").write_text("SECRET-OUTSIDE", encoding="utf-8")
+    resp = _client().get(f"/ws/{ws_id}/files/{raw}")
+    assert resp.status_code == 404
+    assert "SECRET-OUTSIDE" not in resp.text
+
+
+def test_case_tricked_escape_is_refused(workspace: Path, tmp_path: Path):
+    """§3 row 11: a case variant of a real outside path must not serve it --
+    on Windows the filesystem matches case-insensitively, so only containment
+    (not absence) explains the 404."""
+    ws_id = _register(workspace)
+    outside = _escape_target(tmp_path)
+    (outside / "secret.txt").write_text("SECRET-OUTSIDE", encoding="utf-8")
+    resp = _client().get(
+        f"/ws/{ws_id}/files/../{outside.name.upper()}/SECRET.TXT"
+    )
+    assert resp.status_code == 404
+    assert "SECRET-OUTSIDE" not in resp.text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="case-insensitive matching is Windows")
+def test_case_variant_inside_the_root_serves(workspace: Path):
+    """§3 row 11b: a case-variant of a real in-root file is the same file and
+    still inside the root, so it serves (containment, not a case filter)."""
+    ws_id = _register(workspace)
+    (workspace / "inside.txt").write_text("INSIDE", encoding="utf-8")
+    resp = _client().get(f"/ws/{ws_id}/files/INSIDE.TXT")
+    assert resp.status_code == 200
+    assert resp.text == "INSIDE"
+
+
+def test_symlink_file_and_chain_out_of_root_refused(workspace: Path, tmp_path: Path):
+    """§3 rows 12b/13 (review F3): a link to an outside *file* and a link
+    chained through an in-root link both refuse with the same 404."""
+    ws_id = _register(workspace)
+    target = _escape_target(tmp_path)
+    (target / "secret.txt").write_text("SECRET-OUTSIDE", encoding="utf-8")
+    file_link = workspace / "chain-file"
+    chain_start = workspace / "chain-a"
+    chain_link = workspace / "chain-b"
+    try:
+        file_link.symlink_to(target / "secret.txt")
+        chain_start.symlink_to(target, target_is_directory=True)
+        chain_link.symlink_to(chain_start, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation not permitted on this host")
+    client = _client()
+    for rel in ("chain-file", "chain-b/secret.txt"):
+        resp = client.get(f"/ws/{ws_id}/files/{rel}")
+        assert resp.status_code == 404
+        assert "SECRET-OUTSIDE" not in resp.text
+
+
 def test_missing_path_is_404(workspace: Path):
     ws_id = _register(workspace)
     assert _client().get(f"/ws/{ws_id}/files/no-such-file.txt").status_code == 404
