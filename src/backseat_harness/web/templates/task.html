@@ -272,8 +272,12 @@
           {{ step.get("evidence", "") }}
           {# D3/D14: every stored artifact stays visible as its own string; only
              one that resolves to a file inside the workspace becomes an href.
-             Non-resolving entries are plain text -- no marker, no omission. #}
-          {% set artifacts = task.step_artifacts.get(step_id) %}
+             Non-resolving entries are plain text -- no marker, no omission.
+             5.5: the field itself is guarded — a daemon holding pre-change
+             modules serves this (reloaded-from-disk) template a task object
+             without ``step_artifacts``, and None or a non-mapping from any
+             other partial shape must degrade to "no list", never a 500. #}
+          {% set artifacts = (task.step_artifacts if task.step_artifacts is mapping else {}).get(step_id) %}
           {% if artifacts %}
           <ul class="step-artifacts">
             {% for item in artifacts %}

@@ -15,12 +15,14 @@ Shell tests drive the real PTYSessionManager and a real child process.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sqlite3
 import subprocess
 import sys
 import time
+import traceback
 from datetime import datetime
 from html import unescape
 from html.parser import HTMLParser
@@ -5133,6 +5135,143 @@ def test_artifact_markup_renders_as_its_literal_stored_string(workspace: Path):
     # became text, not a link.
     for raw in ("<script>", "<img", "<b>", 'href="javascript:'):
         assert raw not in row
+
+
+# --- 5.5: the task page cannot 500 on a partial task shape ----------------------
+
+#: Sentinel: the pre-change TaskDetail simply has no ``step_artifacts`` field.
+_MISSING = object()
+
+#: The field list a daemon holds before commit 0a4f73f (the 2026-11-15 incident:
+#: pid 19016 served the reloaded-from-disk template, which by then read
+#: ``task.step_artifacts``, against modules that predate the field).
+_PRE_CHANGE_FIELDS = dict(
+    slug="guard-lane",
+    goal="guard goal",
+    status="done",
+    badge="done",
+    run_action="Run",
+    provider="default",
+    iteration=1,
+    generation=1,
+    reason="",
+    updated_at=0.0,
+    remarks=[],
+    uptime="N/A",
+    uptime_tone="neutral",
+    user_brief=None,
+    active_step_ids=[],
+    managed_href=None,
+    operator_href=None,
+    manager_href=None,
+)
+
+
+def _pre_change_task(checklist: dict, step_artifacts: object = _MISSING) -> SimpleNamespace:
+    fields = dict(_PRE_CHANGE_FIELDS)
+    fields["checklist"] = checklist
+    if step_artifacts is not _MISSING:
+        fields["step_artifacts"] = step_artifacts
+    return SimpleNamespace(**fields)
+
+
+def _server_error_client() -> TestClient:
+    """A client that lets the 500 surface as a response, like a real server."""
+    return TestClient(
+        create_app(port=_PORT),
+        base_url=f"http://localhost:{_PORT}",
+        raise_server_exceptions=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("step_artifacts", "usable"),
+    [
+        (_MISSING, False),
+        (None, False),
+        (["not", "a", "mapping"], False),
+        ({"1-done": [{"href_path": "report.md"}]}, True),
+        ({"1-done": ["plain string entry"]}, True),
+    ],
+    ids=["missing-attr", "none", "non-mapping", "entry-missing-keys", "entry-non-dict"],
+)
+def test_task_page_survives_partial_step_artifact_shapes(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, step_artifacts: object, usable: bool
+):
+    """5.5: a task object without a usable ``step_artifacts`` must not 500 the
+    task page.
+
+    The 2026-11-15 incident: commit 97ac9a7 taught task.html to read
+    ``task.step_artifacts`` while the running daemon still held pre-change
+    modules, so the template met the field missing and the page answered 500.
+    The template guards the read; the page degrades to what D12/D16 require
+    (the evidence cell keeps its text; a usable mapping still renders; a
+    missing/None/non-mapping one degrades to no list)."""
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "guard-lane"
+    lane.mkdir(parents=True)
+    (lane / "goal.md").write_text("guard goal\n", encoding="utf-8")
+    (lane / "checklist.json").write_text(
+        json.dumps(
+            {
+                "steps": {
+                    "1-done": {
+                        "title": "Done",
+                        "status": "done",
+                        "evidence": "evidence text",
+                    }
+                },
+                "remarks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    task_obj = _pre_change_task(
+        {"1-done": {"title": "Done", "status": "done", "evidence": "evidence text"}},
+        step_artifacts,
+    )
+    monkeypatch.setattr(task_service, "load_task", lambda ws_path, slug: task_obj)
+
+    with _server_error_client() as client:
+        resp = client.get(f"/ws/{ws_id}/tasks/guard-lane")
+    assert resp.status_code == 200, resp.text
+    # The lane itself still renders.
+    assert "evidence text" in resp.text
+    if not usable:
+        assert '<ul class="step-artifacts">' not in resp.text
+
+
+def test_unhandled_error_leaves_its_traceback_in_the_daemon_log(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    """5.5: the 2026-11-15 500 reached no log, so it was undiagnosable. An
+    unhandled error must now leave its traceback on the ``daemon.web`` logger
+    (which propagates into ~/.backseat/daemon.log under the daemon) while the
+    client still gets the default 500 body."""
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "boom-lane"
+    lane.mkdir(parents=True)
+    (lane / "goal.md").write_text("boom\n", encoding="utf-8")
+
+    def exploding_load(workspace_path: Path, slug: str):
+        raise RuntimeError("forced: lane load exploded")
+
+    monkeypatch.setattr(task_service, "load_task", exploding_load)
+
+    with caplog.at_level(logging.ERROR, logger="daemon.web"):
+        with _server_error_client() as client:
+            resp = client.get(f"/ws/{ws_id}/tasks/boom-lane")
+
+    assert resp.status_code == 500
+    assert resp.text == "Internal Server Error"
+    records = [r for r in caplog.records if r.name == "daemon.web"]
+    assert len(records) == 1
+    record = records[0]
+    assert record.levelno == logging.ERROR
+    assert f"unhandled error serving GET /ws/{ws_id}/tasks/boom-lane" in record.getMessage()
+    formatted = "".join(traceback.format_exception(*record.exc_info))
+    assert "Traceback (most recent call last)" in formatted
+    assert "RuntimeError: forced: lane load exploded" in formatted
 
 
 def test_task_page_raw_link_opens_the_lane_directory(workspace: Path):
