@@ -110,6 +110,25 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run.set_defaults(func=_cmd_run)
 
+    steer = sub.add_parser(
+        "steer",
+        help="record an owner remark on a live lane, or restart it with the brief",
+    )
+    steer.add_argument("slug")
+    steer.add_argument(
+        "brief",
+        metavar="BRIEF",
+        help="the owner's words: a remark recorded on a live lane, or the "
+        "instruction a not-live lane restarts with",
+    )
+    steer.add_argument(
+        "--interrupt",
+        action="store_true",
+        help="if this lane is already running, stop it (its harness and providers "
+        "only) and run with the brief instead of only recording a remark",
+    )
+    steer.set_defaults(func=_cmd_steer)
+
     takeover = sub.add_parser(
         "takeover",
         help="open the managed session interactively to answer/unblock it, then resume",
@@ -418,6 +437,51 @@ def _claim_or_interrupt(
     except db.ClaimConflict as exc:
         return str(exc), False
     return None, True
+
+
+def _cmd_steer(args) -> int:
+    """One steering command, three policies, decided by the registry's live claim.
+
+    The claim row is the only "in progress" signal: a ``continue`` state with no
+    live harness is resumable, not running. On a live lane the brief is recorded
+    as an owner remark -- an append-only write to ``owner-remarks.jsonl``, never
+    a second writer to ``checklist.json``/``state.json``/``binding.json``, which
+    the loop owns via read-modify-write -- unless ``--interrupt`` explicitly opts
+    into stopping the holder. A not-live lane (or an interrupted one) restarts
+    with the brief through the exact ``run`` path, claim and journal included.
+    """
+    config = load_config(args.workspace, args.slug)
+    paths = config.task_paths(args.slug)
+    if not paths.goal.exists():
+        _emit(args, {"slug": args.slug, "error": "unknown task"}, f"No task '{args.slug}'")
+        return 2
+    brief = (args.brief or "").strip()
+    if not brief:
+        error = "steer needs a brief: the owner's remark or new instruction"
+        _emit(args, {"slug": args.slug, "error": error}, error)
+        return 2
+
+    task_relpath = paths.root.relative_to(config.workspace_root).as_posix()
+    with db.open_db() as conn:
+        row = db.get_task(conn, config.workspace_root, task_relpath)
+    live = row is not None and db.pid_live(row["harness_pid"], row["harness_start"])
+
+    if live and not args.interrupt:
+        record = storage.append_owner_remark(paths, brief)
+        _emit(
+            args,
+            {"slug": args.slug, "recorded": True, "restarted": False, "remark": record},
+            f"Recorded owner remark on '{args.slug}' (lane is live; not restarted)",
+        )
+        return 0
+
+    # Not live (restart with the brief), or live with an explicit --interrupt
+    # (stop the holder, then claim): both are exactly `run`'s job, so the brief
+    # rides run's whole machinery -- sweep, claim, journal, loop.
+    run_args = argparse.Namespace(**vars(args))
+    run_args.goal = brief
+    run_args.prompt = None
+    return _cmd_run(run_args)
 
 
 @contextmanager

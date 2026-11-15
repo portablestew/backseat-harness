@@ -513,3 +513,100 @@ def test_problem_repeat_cap_warns_once_on_the_effective_value(
     err = capsys.readouterr().err
     assert err.count("[warn] config:") == 1
     assert "problem_repeat_cap = -4 is negative" in err
+
+
+# --- [ask]: the Ask advisor profile, inheriting from [manager] (docs 2-plan) ---
+
+
+def test_ask_defaults_follow_the_manager(tmp_path, fake_home):
+    cfg = load_config(tmp_path, home=fake_home)
+    assert (cfg.ask.provider, cfg.ask.model, cfg.ask.agent) == (
+        DEFAULT_MANAGER_PROVIDER,
+        None,
+        None,
+    )
+    assert cfg.ask.extra_args == ()
+
+
+def test_ask_inherits_the_manager_provider_model_and_agent(tmp_path, fake_home):
+    _write(
+        tmp_path / ".backseat" / "config.toml",
+        '[manager]\nprovider = "claude"\nmodel = "sonnet"\nagent = "mgr-agent"\n',
+    )
+    cfg = load_config(tmp_path, home=fake_home)
+    assert (cfg.ask.provider, cfg.ask.model, cfg.ask.agent) == (
+        "claude",
+        "sonnet",
+        "mgr-agent",
+    )
+    # An explicit [ask] value keeps its own and leaves [manager] untouched.
+    _write(
+        tmp_path / ".backseat" / "config.toml",
+        '[manager]\nprovider = "claude"\nagent = "mgr-agent"\n'
+        '[ask]\nprovider = "kiro"\nagent = "advisor"\n',
+    )
+    cfg = load_config(tmp_path, home=fake_home)
+    assert (cfg.ask.provider, cfg.ask.model, cfg.ask.agent) == ("kiro", None, "advisor")
+    assert (cfg.manager.provider, cfg.manager.agent) == ("claude", "mgr-agent")
+
+
+def test_an_explicit_ask_provider_does_not_take_the_managers_model(tmp_path, fake_home):
+    """A model is inherited only along with its provider, so a manager model is
+    never sent to another CLI -- the same rule the operator profile follows."""
+    _write(
+        tmp_path / ".backseat" / "config.toml",
+        '[manager]\nprovider = "claude"\nmodel = "sonnet"\n[ask]\nprovider = "opencode"\n',
+    )
+    cfg = load_config(tmp_path, home=fake_home)
+    assert (cfg.ask.provider, cfg.ask.model) == ("opencode", None)
+    assert (cfg.manager.provider, cfg.manager.model) == ("claude", "sonnet")
+
+
+def test_ask_extra_args_fall_back_to_the_same_file_operator(tmp_path):
+    """A config file that sets [operator].extra_args and [ask] without its own
+    steers the ask profile too -- the channel the manager already shares."""
+    _write(
+        tmp_path / ".backseat" / "config.toml",
+        '[operator]\nextra_args = ["--op"]\n[manager]\nprovider = "claude"\n',
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.ask.extra_args == ("--op",)
+    assert cfg.ask_profile().extra_args == ("--op",)
+
+
+def test_ask_extra_args_win_over_the_operator_fallback(tmp_path):
+    _write(
+        tmp_path / ".backseat" / "config.toml",
+        '[operator]\nextra_args = ["--op"]\n[ask]\nextra_args = ["--x"]\n',
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.ask.extra_args == ("--x",)
+    profile = cfg.ask_profile()
+    assert (profile.provider, profile.extra_args) == (DEFAULT_MANAGER_PROVIDER, ("--x",))
+
+
+def test_ask_extra_args_inherit_across_layers(tmp_path, fake_home):
+    """An [ask].extra_args resolved at the user layer survives a workspace layer
+    that does not mention [ask] -- the same absent-key rule every other field
+    follows (test_absent_key_inherits_lower_layer)."""
+    _write(fake_home / ".backseat" / "config.toml", '[ask]\nextra_args = ["--u"]\n')
+    _write(tmp_path / ".backseat" / "config.toml", '[manager]\nprovider = "claude"\n')
+    cfg = load_config(tmp_path, home=fake_home)
+    assert cfg.ask.extra_args == ("--u",)
+    assert cfg.ask_profile().extra_args == ("--u",)
+
+
+def test_ask_profile_is_the_operator_shape_with_verify_cleared(tmp_path, fake_home):
+    _write(
+        tmp_path / ".backseat" / "config.toml",
+        '[manager]\nprovider = "claude"\nmodel = "sonnet"\n'
+        '[operator]\nverify_commands = ["pytest"]\n[ask]\nagent = "advisor"\n',
+    )
+    profile = load_config(tmp_path, home=fake_home).ask_profile()
+    assert (profile.provider, profile.model, profile.agent) == (
+        "claude",
+        "sonnet",
+        "advisor",
+    )
+    # The advisor is advisory: it never runs the workspace's validation.
+    assert profile.verify_commands == []

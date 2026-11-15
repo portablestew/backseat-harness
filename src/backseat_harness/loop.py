@@ -289,6 +289,9 @@ def run_task(
             # leaks past the run's end into a later resume.
             owner_brief=owner_brief or None,
             pending_question=pending_question or None,
+            # The steer command's append-only channel, read fresh on every call
+            # so a remark recorded mid-run reaches the next review.
+            owner_remarks=storage.read_owner_remarks(paths),
         )
         # One budget for every unusable reply, whatever made it unusable. An
         # unparsable envelope and a bad model slot are the same failure to the

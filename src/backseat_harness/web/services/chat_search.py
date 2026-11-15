@@ -131,10 +131,11 @@ class SessionSearchResult:
     project: str | None
     mtime: float
     preview: str
-    classification: str  # "backseat task" | "operator" | "other"
+    classification: str  # "backseat task" | "operator" | "ask" | "other"
     prompt: str = ""  # parsed user-prompt excerpt (other chats)
     marker_id: str = ""  # backseat task root UUID (task chats)
     operator_slug: str = ""  # task slug (operator chats)
+    ask_slug: str = ""  # task slug (ask sessions)
 
 
 def _normalize(path: str | Path) -> str:
@@ -185,14 +186,18 @@ def _is_backseat_session(text: str) -> bool:
     """Return True when the session's *first user message* carries a backseat marker.
 
     Only that message is read (see ``_first_user_message``): a real
-    ``START SESSION`` root-UUID marker or a real ``OPERATOR SESSION`` tag.
-    A later turn quoting either syntax is not a harness session, so it must not
-    be filtered out of a listing as one.
+    ``START SESSION`` root-UUID marker, a real ``OPERATOR SESSION`` tag, or a
+    real ``ASK SESSION`` tag. A later turn quoting any syntax is not a harness
+    session, so it must not be filtered out of a listing as one. Ask sessions
+    are filtered too: they are the harness's advisory session on a task, not an
+    ordinary chat.
     """
     head = _first_user_message(text)
     if marker.parse_marker(head) is not None:
         return True
     if marker.OPERATOR_SESSION_RE.search(head):
+        return True
+    if marker.ASK_SESSION_RE.search(head):
         return True
     return False
 
@@ -310,7 +315,7 @@ def list_recent_chats(workspace: Path | str, limit: int = 20) -> list[ChatInfo]:
 
 
 def classify_session(text: str) -> str:
-    """Classify a session transcript: "backseat task", "operator", or "other".
+    """Classify a session transcript: "backseat task", "operator", "ask", or "other".
 
     Only the session's *first user message* is inspected (``_first_user_message``),
     because that is the only place the harness writes its marker. A later turn
@@ -323,6 +328,8 @@ def classify_session(text: str) -> str:
     - "operator": a real ``OPERATOR SESSION`` tag, i.e. one carrying at least one
       slug/phase token (``marker.OPERATOR_SESSION_RE``). The manager's sessions
       tag this way too, with ``manager-<phase>`` in the slug position.
+    - "ask": a real ``ASK SESSION`` tag naming the task slug
+      (``marker.ASK_SESSION_RE``) -- the harness's advisory session on one task
     - "other": no marker in the first user message
     """
     head = _first_user_message(text)
@@ -330,6 +337,8 @@ def classify_session(text: str) -> str:
         return "backseat task"
     if marker.OPERATOR_SESSION_RE.search(head):
         return "operator"
+    if marker.ASK_SESSION_RE.search(head):
+        return "ask"
     return "other"
 
 
@@ -387,6 +396,7 @@ def search_all_sessions(query: str = "", limit: int = 200) -> list[SessionSearch
             prompt = ""
             marker_id = ""
             operator_slug = ""
+            ask_slug = ""
         else:
             # One scoped read of the first user message feeds the classification
             # and both marker extractions: the identity marker lives only there,
@@ -400,6 +410,7 @@ def search_all_sessions(query: str = "", limit: int = 200) -> list[SessionSearch
             parsed_marker = marker.parse_marker(head)
             marker_id = parsed_marker[0] if parsed_marker else ""
             operator_slug = marker.parse_operator_marker(head) or ""
+            ask_slug = marker.parse_ask_marker(head) or ""
 
         # Absolute workspace dir: ``ChatRef.project`` is only a basename, so the
         # dir is recovered from the provider's own store (the homepage search
@@ -422,6 +433,7 @@ def search_all_sessions(query: str = "", limit: int = 200) -> list[SessionSearch
             prompt=prompt,
             marker_id=marker_id,
             operator_slug=operator_slug,
+            ask_slug=ask_slug,
         ))
 
     return results
@@ -718,7 +730,9 @@ def homepage_search(query: str = "", limit: int = 20) -> list[HomepageResult]:
     lane, keeping the first hit's sort position and metadata. A hit whose task
     lane no longer resolves (managed or operator) is harness-internal and is
     dropped: a marker-bearing session is a task by definition, so it is never
-    shown as an ordinary chat.
+    shown as an ordinary chat. Ask sessions are dropped outright: they are the
+    harness's advisory session on a task, so they are neither a task-history
+    row nor an ordinary chat.
     """
     # Extra raw results so task dedup still fills the row cap.
     raw = search_all_sessions(query, limit * 3)
@@ -732,6 +746,10 @@ def homepage_search(query: str = "", limit: int = 20) -> list[HomepageResult]:
         if len(rows) >= limit:
             break
 
+        if result.classification == "ask":
+            # Advisory sessions belong to the task page's Ask button, not to
+            # search results: never a task row, never an ordinary chat row.
+            continue
         if result.classification == "backseat task":
             lane = _task_lane(result, lane_index)
             if lane is None:

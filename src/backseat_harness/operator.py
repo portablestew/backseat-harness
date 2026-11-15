@@ -76,8 +76,14 @@ class ReviewInputs:
     #: The question the operator escalated with, when the lane was left blocked
     #: by an ``ask_human``. Captured from ``state.reason`` before the run
     #: overwrites it, and rendered beside the brief: an answer with no question
-    #: attached is not answerable, and the operator has no memory of asking.
+    #: attached is not answerable, and the operator has no memory of having asked.
     pending_question: str | None = None
+    #: Owner remarks recorded by ``steer`` in the lane's append-only
+    #: ``owner-remarks.jsonl`` -- deliberately never merged into
+    #: ``checklist.json``, so this section is the only channel through which
+    #: they reach the operator's report. They ride every call of every run:
+    #: standing steering, most recent last.
+    owner_remarks: list[str] = field(default_factory=list)
 
     @property
     def is_planning(self) -> bool:
@@ -93,6 +99,11 @@ CHECKLIST_FIELD_LIMIT = 400
 #: How many of the most recent ``remarks`` survive inline. Older ones are already
 #: superseded by step evidence or the handoff docs.
 CHECKLIST_RECENT_REMARKS = 10
+
+#: How many of the most recent owner remarks survive inline. Older ones stay in
+#: ``owner-remarks.jsonl`` on disk; the section points there, the same posture
+#: the checklist's own remarks channel keeps.
+OWNER_REMARKS_RECENT = 10
 
 #: Fields kept for a step already marked ``done``. Its notes and evidence were
 #: verified when the step closed, so re-inlining them on every call buys a long
@@ -185,6 +196,7 @@ def build_prompt(inputs: ReviewInputs) -> str:
     return f"{head}\n\n" + _TEMPLATE.format(
         goal_prompt=inputs.goal_prompt.strip(),
         owner_brief=_owner_brief_section(inputs),
+        owner_remarks=_owner_remarks_section(inputs),
         task_dir=task_dir,
         docs_dir=f"{task_dir}/docs",
         docs=docs,
@@ -230,6 +242,35 @@ def _owner_brief_section(inputs: ReviewInputs) -> str:
         "You left this lane blocked on the question below. The owner has "
         f"answered it.\n\n### Your question\n{inputs.pending_question.strip()}"
         f"\n\n### Their answer\n{inputs.owner_brief.strip()}\n\n{precedence}\n"
+    )
+
+
+def _owner_remarks_section(inputs: ReviewInputs) -> str:
+    """Render the owner remarks ``steer`` recorded for this lane.
+
+    These are the owner's standing words, read off the lane's append-only
+    ``owner-remarks.jsonl`` and never merged into ``checklist.json`` -- this
+    section is the only way they reach the operator. Oldest first, so the most
+    recent word reads last; older entries beyond the inline cap stay on disk,
+    with a pointer like the checklist's clipped fields carry. Empty when none
+    were recorded.
+    """
+    if not inputs.owner_remarks:
+        return ""
+    recent = inputs.owner_remarks[-OWNER_REMARKS_RECENT:]
+    lines = "\n".join(f"- {r.strip()}" for r in recent)
+    hidden = len(inputs.owner_remarks) - len(recent)
+    suffix = ""
+    if hidden:
+        suffix = (
+            f"\n..[{hidden} earlier remarks omitted; "
+            f"read `{inputs.task_dir}/owner-remarks.jsonl`]"
+        )
+    return (
+        "\n## Owner remarks (recorded by the task owner; most recent last)\n"
+        f"{lines}{suffix}\n\n"
+        "Treat these as the owner's standing intent: where they contradict the "
+        "goal-prompt above, the most recent remark wins.\n"
     )
 
 
@@ -359,6 +400,7 @@ _TEMPLATE = """# backseat-harness: operator call
 ## Goal-prompt
 {goal_prompt}
 {owner_brief}
+{owner_remarks}
 ## Task directory
 `{task_dir}` holds the goal-prompt and checklist. You may point the managed
 agent at it for the big picture.

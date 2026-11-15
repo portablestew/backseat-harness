@@ -171,16 +171,27 @@ def _session_dirs(database: str) -> dict[str, str]:
             f"file:{path.resolve().as_posix()}?mode=ro", uri=True, timeout=5.0
         )
         try:
-            rows = conn.execute("SELECT id, directory FROM session").fetchall()
+            # opencode <=1.x kept sessions in `session`; 2.x renamed it to
+            # `session_v2` (chat-mother-forker's two storage schemas, same
+            # (id, directory) shape). Read whichever tables exist and merge:
+            # a store from either era -- or mid-migration, mirroring both --
+            # recovers its directories, and skipping an absent table keeps a
+            # single-schema store from blanking the whole mapping.
+            for table in ("session", "session_v2"):
+                try:
+                    rows = conn.execute(f"SELECT id, directory FROM {table}").fetchall()
+                except sqlite3.Error:
+                    continue
+                for row in rows:
+                    session_id, directory = row[0], row[1]
+                    if (
+                        isinstance(session_id, str)
+                        and isinstance(directory, str)
+                        and directory
+                    ):
+                        mapping[session_id] = directory
         finally:
             conn.close()
-        mapping = {
-            session_id: directory
-            for session_id, directory in ((row[0], row[1]) for row in rows)
-            if isinstance(session_id, str)
-            and isinstance(directory, str)
-            and directory
-        }
     except (sqlite3.Error, OSError, ValueError, TypeError):
         mapping = {}
     _SESSION_DIR_CACHE[database] = (stamp, mapping)

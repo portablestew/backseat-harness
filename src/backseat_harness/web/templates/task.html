@@ -79,6 +79,29 @@
     opacity: 0.5;
     cursor: not-allowed;
   }
+  /* Status title row: the one ✨ Ask button right-aligned beside the heading.
+     Same purple as the Generate Task button (base.html:110-118): it starts an
+     AI session, so it reads differently from Run and Takeover. */
+  .status-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .status-heading h4 {
+    margin: 0;
+  }
+  .ask-btn {
+    background: #6d28d9;
+    border-color: #6d28d9;
+    color: #ffffff;
+    font-size: 0.85rem;
+    padding: 0.3rem 0.85rem;
+  }
+  .ask-btn:hover {
+    background: #7c3aed;
+    border-color: #7c3aed;
+  }
   /* Artifact bullets in the evidence cell: compact, so the list does not
      stretch the row. */
   .step-artifacts {
@@ -172,7 +195,14 @@
 
 <div class="task-columns">
   <section>
-    <h4>Status <span class="badge" data-status="{{ task.status }}">{{ task.badge }}</span></h4>
+    <div class="status-heading">
+      <h4>Status <span class="badge" data-status="{{ task.status }}">{{ task.badge }}</span></h4>
+      {# One Ask button, no options: a plain POST starts the advisory session and
+         redirects to the shell page. No transcript link is ever shown for it. #}
+      <form method="post" action="/ws/{{ ws_id }}/tasks/{{ task.slug }}/ask">
+        <button type="submit" class="btn ask-btn">✨ Ask</button>
+      </form>
+    </div>
     <table class="task-meta">
       <tr>
         <td>Uptime</td>
@@ -300,6 +330,16 @@
   <h5>Remarks</h5>
   <ul>
     {% for r in task.remarks %}
+    <li>{{ r }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  {% if task.owner_remarks %}
+  {# steer's append-only channel: never checklist.remarks, so its own heading. #}
+  <h5>Owner remarks</h5>
+  <ul>
+    {% for r in task.owner_remarks %}
     <li>{{ r }}</li>
     {% endfor %}
   </ul>

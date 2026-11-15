@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 
 from backseat_harness.config import TaskPaths
@@ -134,6 +135,52 @@ def read_ledger(paths: TaskPaths) -> Iterator[LedgerEntry]:
         line = line.strip()
         if line:
             yield LedgerEntry.from_dict(json.loads(line))
+
+
+def append_owner_remark(paths: TaskPaths, text: str, at: float | None = None) -> dict:
+    """Append one owner remark to the lane's ``owner-remarks.jsonl``; return it.
+
+    The owner's channel into the loop: append-only JSONL, one object per line,
+    written only by the ``steer`` command. Deliberately never a
+    read-modify-write of ``checklist.json``/``state.json`` -- the loop owns
+    those, and a second writer there can clobber a concurrent merge. JSON
+    escaping keeps a multi-line remark on its own single line, and the record
+    mirrors the ledger's ``at``/``at_local`` pair.
+    """
+    stamp = time.time() if at is None else at
+    entry = {
+        "at": stamp,
+        "at_local": datetime.fromtimestamp(stamp).astimezone().isoformat(
+            timespec="seconds"
+        ),
+        "text": text,
+    }
+    paths.root.mkdir(parents=True, exist_ok=True)
+    with paths.owner_remarks.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
+def read_owner_remarks(paths: TaskPaths) -> list[str]:
+    """The owner remarks' texts, oldest first; ``[]`` when none were recorded.
+
+    A line that will not parse is skipped rather than fatal: one bad record must
+    not take down the operator prompt or the task page that reads them.
+    """
+    if not paths.owner_remarks.exists():
+        return []
+    remarks: list[str] = []
+    for line in paths.owner_remarks.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("text"), str):
+            remarks.append(data["text"])
+    return remarks
 
 
 def read_goal(paths: TaskPaths) -> str:

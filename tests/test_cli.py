@@ -680,6 +680,155 @@ def test_prompt_without_a_note_still_resumes_a_blocked_lane(tmp_path, monkeypatc
     assert seen["owner_brief"] is None
 
 
+# --- steer: one command, three policies, decided by the live claim ---
+
+
+def _claimed_lane(tmp_path, slug="a", *, pid=101, start=1000.0, providers=()):
+    """A scaffolded lane whose registry row names a harness (and providers).
+
+    ``providers`` is a list of ``(pid, start)`` pairs as recorded at spawn."""
+    relpath = f".backseat/tasks/{slug}"
+    assert main(["-C", str(tmp_path), "init", slug, "Goal"]) == 0
+    with db.open_db() as conn:
+        db.claim_task(conn, tmp_path, relpath, pid, start)
+        if providers:
+            db.record_provider(
+                conn,
+                tmp_path,
+                relpath,
+                [p for p, _ in providers],
+                [s for _, s in providers],
+            )
+    return relpath
+
+
+def _lane_hashes(paths):
+    """sha256 of the loop-owned files, None when the file does not exist yet."""
+    import hashlib
+
+    return {
+        name: (
+            hashlib.sha256((paths.root / name).read_bytes()).hexdigest()
+            if (paths.root / name).exists()
+            else None
+        )
+        for name in ("checklist.json", "state.json", "binding.json")
+    }
+
+
+def test_steer_records_a_remark_on_a_live_lane_and_never_touches_lane_files(
+    tmp_path, monkeypatch, capsys
+):
+    """A live claim row means "in progress": the brief is an owner remark, and
+    the loop-owned files come out byte-identical (the C2 hash check)."""
+    from conftest import FakeProvider
+
+    import backseat_harness.cli as cli
+    from backseat_harness import storage
+
+    monkeypatch.setattr(cli, "get_provider", lambda name: FakeProvider())
+
+    def no_run(**kwargs):  # pragma: no cover - must not be called
+        raise AssertionError("a live lane must not run without --interrupt")
+
+    monkeypatch.setattr(cli, "run_task", no_run)
+
+    _claimed_lane(tmp_path)
+    live = {101: 1000.0}
+    _seat(monkeypatch, live, [])
+    capsys.readouterr()  # drop `init`'s output so only steer's JSON remains
+
+    paths = load_config(tmp_path).task_paths("a")
+    before = _lane_hashes(paths)
+
+    rc = main(["-C", str(tmp_path), "--format", "json", "steer", "a", "Keep the budget."])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["recorded"] is True
+    assert payload["restarted"] is False
+    assert payload["remark"]["text"] == "Keep the budget."
+
+    assert storage.read_owner_remarks(paths) == ["Keep the budget."]
+    assert _lane_hashes(paths) == before
+
+
+def test_steer_interrupt_stops_a_live_lane_and_runs_with_the_brief(
+    tmp_path, monkeypatch, capsys
+):
+    """--interrupt is the explicit opt-in: the holder dies, the claim is taken,
+    and the brief rides the run path. No remark is recorded."""
+    from conftest import FakeProvider
+
+    import backseat_harness.cli as cli
+    from backseat_harness import storage
+    from backseat_harness.models import TaskResult, TaskStatus
+
+    monkeypatch.setattr(cli, "get_provider", lambda name: FakeProvider())
+    seen = {}
+
+    def fake_run_task(**kwargs):
+        seen.update(kwargs)
+        return TaskResult(slug="a", status=TaskStatus.COMPLETE, iterations=1)
+
+    monkeypatch.setattr(cli, "run_task", fake_run_task)
+
+    _claimed_lane(tmp_path, providers=[(201, 2001.0)])
+    events: list[str] = []
+    live = {101: 1000.0, 201: 2001.0}
+    live[os.getpid()] = 5000.0  # the re-run's own claim stamps this pid
+    _seat(monkeypatch, live, events)
+
+    rc = main(["-C", str(tmp_path), "steer", "a", "Stop and redo", "--interrupt"])
+    assert rc == 0
+    assert seen["owner_brief"] == "Stop and redo"
+    # The harness goes first, then its recorded providers.
+    assert events == ["kill(101)", "kill(201)"]
+    paths = load_config(tmp_path).task_paths("a")
+    assert storage.read_owner_remarks(paths) == []
+    err = capsys.readouterr().err
+    # The re-run claimed the row for its body (the claim stamp proves it) and
+    # released it on the run's clean end -- the row exists only while live.
+    assert "[run] start" in err and "task=.backseat/tasks/a" in err
+    with db.open_db() as conn:
+        assert db.get_task(conn, tmp_path, ".backseat/tasks/a") is None
+
+
+def test_steer_restarts_a_not_live_lane_with_the_brief(tmp_path, monkeypatch):
+    """No live claim row: the lane restarts with the brief, and nothing is
+    appended to owner-remarks.jsonl."""
+    from conftest import FakeProvider
+
+    import backseat_harness.cli as cli
+    from backseat_harness import storage
+    from backseat_harness.models import TaskResult, TaskStatus
+
+    monkeypatch.setattr(cli, "get_provider", lambda name: FakeProvider())
+    seen = {}
+
+    def fake_run_task(**kwargs):
+        seen.update(kwargs)
+        return TaskResult(slug="a", status=TaskStatus.COMPLETE, iterations=1)
+
+    monkeypatch.setattr(cli, "run_task", fake_run_task)
+    assert main(["-C", str(tmp_path), "init", "a", "Goal"]) == 0
+
+    rc = main(["-C", str(tmp_path), "steer", "a", "Try the other design"])
+    assert rc == 0
+    assert seen["owner_brief"] == "Try the other design"
+    assert storage.read_owner_remarks(load_config(tmp_path).task_paths("a")) == []
+
+
+def test_steer_refuses_an_unknown_slug_and_an_empty_brief(tmp_path, capsys):
+    rc = main(["-C", str(tmp_path), "steer", "ghost", "hello"])
+    assert rc == 2
+    assert "No task 'ghost'" in capsys.readouterr().out
+
+    assert main(["-C", str(tmp_path), "init", "a", "Goal"]) == 0
+    rc = main(["-C", str(tmp_path), "steer", "a", "   "])
+    assert rc == 2
+    assert "needs a brief" in capsys.readouterr().out
+
+
 def _capture_operator_spawn(monkeypatch, provider=None, call=None):
     """Stub the operator spawn end to end and capture the stdin prompt."""
     from conftest import FakeProvider

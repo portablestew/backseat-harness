@@ -256,9 +256,12 @@ def test_interactive_command_resumes_session_or_starts_fresh(session, argv):
 
 def test_history_provider_matches_chat_mother_forker_name():
     # history.py scopes lookups by this name; a typo silently disables sizing.
+    # kiro-cli 3.x (the installed line) writes the store chat-mother-forker
+    # lists under `kiro_ide_v2` -- the 2.x `kiro_cli` store no longer receives
+    # fresh sessions (docs/4-validation.md V9).
     from chat_mother_forker import default_providers
 
-    assert KiroProvider.history_provider == "kiro_cli"
+    assert KiroProvider.history_provider == "kiro_ide_v2"
     names = {p.name for p in default_providers()}
     assert KiroProvider.history_provider in names
 

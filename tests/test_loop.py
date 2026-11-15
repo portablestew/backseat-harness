@@ -228,6 +228,39 @@ def test_the_question_rides_review_calls_beside_its_answer(config, task):
         assert "Use sqlite." in prompt
 
 
+def test_owner_remarks_reach_every_operator_prompt(config, task):
+    """steer's append-only channel is the report the operator receives: read
+    fresh on every call, and never merged into checklist.json."""
+    slug, paths = task
+    storage.append_owner_remark(paths, "Keep the shared budget.")
+    prompts: list[str] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        return '{"verdict":"done"}'
+
+    run_task(slug, config, FakeProvider(), _managed_runner_ok, operator_invoker, first_prompt="go")
+    assert "## Owner remarks" in prompts[0]
+    assert "Keep the shared budget." in prompts[0]
+    # A remark is steering, not checklist content: the loop's file is untouched.
+    assert storage.read_owner_remarks(paths) == ["Keep the shared budget."]
+    assert "Keep the shared budget." not in json.loads(paths.checklist.read_text())[
+        "remarks"
+    ]
+
+
+def test_no_owner_remarks_section_when_none_recorded(config, task):
+    slug, paths = task
+    prompts: list[str] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        return '{"verdict":"done"}'
+
+    run_task(slug, config, FakeProvider(), _managed_runner_ok, operator_invoker, first_prompt="go")
+    assert "Owner remarks" not in prompts[0]
+
+
 def test_plan_ledger_line_records_the_brief(config, task):
     """The owner's words enter the conversation at the plan line, recorded once."""
     slug, paths = task

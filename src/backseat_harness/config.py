@@ -156,6 +156,24 @@ class ManagerConfig:
 
 
 @dataclass(frozen=True)
+class AskConfig:
+    """Profile for the Ask advisor session (optional ``[ask]`` table).
+
+    Inherits ``provider``, ``model``, and ``agent`` from ``[manager]`` (see
+    ``_resolve_defaults``). ``extra_args`` is its own field -- ``ManagerConfig``
+    has none -- taken from ``[ask].extra_args`` when set, else the operator's,
+    the channel the manager already shares. There is deliberately no
+    ``timeout_s``: an Ask session is a live interactive CLI the owner drives,
+    so no harness-enforced call ceiling applies.
+    """
+
+    provider: str | None = None
+    model: str | None = None
+    agent: str | None = None
+    extra_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Config:
     """Resolved harness configuration for a workspace."""
 
@@ -202,6 +220,7 @@ class Config:
     models: dict[str, str] = field(default_factory=dict)
     operator: OperatorConfig = field(default_factory=OperatorConfig)
     manager: ManagerConfig = field(default_factory=ManagerConfig)
+    ask: AskConfig = field(default_factory=AskConfig)
     web: WebConfig = field(default_factory=WebConfig)
 
     def manager_profile(self) -> OperatorConfig:
@@ -217,6 +236,23 @@ class Config:
             model=self.manager.model,
             agent=self.manager.agent,
             timeout_s=self.manager.timeout_s,
+            verify_commands=[],
+        )
+
+    def ask_profile(self) -> OperatorConfig:
+        """The profile the Ask advisor session launches under.
+
+        Returned as an ``OperatorConfig`` so the ask launch consumes one uniform
+        profile shape (the ``manager_profile`` pattern) with ``extra_args``
+        resolved once. ``verify_commands`` is cleared: the advisor is read-only
+        and advisory, never a validation runner.
+        """
+        return replace(
+            self.operator,
+            provider=self.ask.provider,
+            model=self.ask.model,
+            agent=self.ask.agent,
+            extra_args=self.ask.extra_args,
             verify_commands=[],
         )
 
@@ -287,6 +323,27 @@ class TaskPaths:
     @property
     def ledger(self) -> Path:
         return self.root / "ledger.jsonl"
+
+    @property
+    def owner_remarks(self) -> Path:
+        """Append-only owner remarks (``steer``'s remark channel).
+
+        Written only by the ``steer`` command, read by the operator prompt and
+        the task page. Deliberately not ``checklist.remarks``: the loop owns
+        ``checklist.json`` via read-modify-write, and a second writer there can
+        clobber a concurrent merge.
+        """
+        return self.root / "owner-remarks.jsonl"
+
+    @property
+    def ask(self) -> Path:
+        """The Ask session's resume record: the task iteration at seed time.
+
+        Written only by the web Ask route, read on the next Ask: a stored
+        iteration that differs from the task's current one is the change
+        signal for the resumed session. Never written by the loop.
+        """
+        return self.root / "ask.json"
 
     @property
     def docs(self) -> Path:
@@ -553,6 +610,9 @@ def _resolve_defaults(cfg: Config) -> Config:
     operator_provider = cfg.operator.provider or manager_provider
     operator_model = cfg.operator.model or (cfg.manager.model if operator_inherits else None)
     harness_inherits = cfg.provider is None
+    ask_inherits = cfg.ask.provider is None
+    ask_provider = cfg.ask.provider or manager_provider
+    ask_model = cfg.ask.model or (cfg.manager.model if ask_inherits else None)
     return replace(
         cfg,
         provider=cfg.provider or operator_provider,
@@ -564,6 +624,12 @@ def _resolve_defaults(cfg: Config) -> Config:
             agent=cfg.operator.agent or cfg.manager.agent,
         ),
         manager=replace(cfg.manager, provider=manager_provider),
+        ask=replace(
+            cfg.ask,
+            provider=ask_provider,
+            model=ask_model,
+            agent=cfg.ask.agent or cfg.manager.agent,
+        ),
     )
 
 
@@ -588,6 +654,19 @@ def _apply_overrides(cfg: Config, data: dict[str, Any], *, user_layer: bool = Fa
         timeout_s=int(mgr_data.get("timeout_s", cfg.manager.timeout_s)),
         review_rounds=int(mgr_data.get("review_rounds", cfg.manager.review_rounds)),
     )
+    ask_data = data.get("ask", {})
+    ask = replace(
+        cfg.ask,
+        provider=ask_data.get("provider", cfg.ask.provider),
+        model=ask_data.get("model", cfg.ask.model),
+        agent=ask_data.get("agent", cfg.ask.agent),
+        # Fall back on the same-layer operator local (built above), so a config
+        # file that sets [operator].extra_args steers [ask] too; an
+        # [ask].extra_args already resolved from a lower layer still wins.
+        extra_args=tuple(
+            ask_data.get("extra_args", cfg.ask.extra_args or operator.extra_args)
+        ),
+    )
     return replace(
         cfg,
         provider=harness.get("provider", cfg.provider),
@@ -610,5 +689,6 @@ def _apply_overrides(cfg: Config, data: dict[str, Any], *, user_layer: bool = Fa
         models=_merge_models(cfg, data),
         operator=operator,
         manager=manager,
+        ask=ask,
         web=_merge_web(cfg.web, data, user_layer=user_layer),
     )

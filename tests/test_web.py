@@ -1552,6 +1552,48 @@ def test_task_page_matches_the_polish_brief(workspace: Path):
     assert "text-decoration: underline" in hover
 
 
+def test_task_page_renders_owner_remarks(workspace: Path):
+    """steer's append-only channel is visible on the page, under its own
+    heading, distinct from the checklist's own remarks."""
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "remarked-lane"
+    lane.mkdir(parents=True)
+    (lane / "goal.md").write_text("goal\n", encoding="utf-8")
+    (lane / "owner-remarks.jsonl").write_text(
+        json.dumps({"at": 1.0, "text": "Keep the shared budget."})
+        + "\n"
+        + json.dumps({"at": 2.0, "text": "Now split it."})
+        + "\n",
+        encoding="utf-8",
+    )
+    (lane / "checklist.json").write_text(
+        json.dumps({"steps": {}, "remarks": ["a checklist remark"]}),
+        encoding="utf-8",
+    )
+
+    with _client() as client:
+        html = client.get(f"/ws/{ws_id}/tasks/remarked-lane").text
+
+    assert "<h5>Owner remarks</h5>" in html
+    assert "<li>Keep the shared budget.</li>" in html
+    assert "<li>Now split it.</li>" in html
+    # The checklist's own remarks channel stays separate.
+    assert "<h5>Remarks</h5>" in html
+    assert "<li>a checklist remark</li>" in html
+
+
+def test_task_page_omits_the_owner_remarks_section_when_none_exist(workspace: Path):
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "quiet-lane"
+    lane.mkdir(parents=True)
+    (lane / "goal.md").write_text("goal\n", encoding="utf-8")
+
+    with _client() as client:
+        html = client.get(f"/ws/{ws_id}/tasks/quiet-lane").text
+
+    assert "Owner remarks" not in html
+
+
 def test_task_page_run_copy_restarts_when_not_in_progress(workspace: Path):
     """[6c]: a finished lane reads "Restart this task ..." and shows no literal
     "(complete)" beside the capsule."""

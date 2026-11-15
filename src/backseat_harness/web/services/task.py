@@ -25,7 +25,7 @@ import json
 import re
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
@@ -446,6 +446,10 @@ class TaskDetail:
     #: so it stays plain text and no absolute href is produced. The template
     #: adds the ``/ws/{ws_id}/files/`` prefix because ``ws_id`` is its to know.
     step_artifacts: dict[str, list[dict]]
+    #: Owner remarks recorded by ``steer`` in the lane's append-only
+    #: ``owner-remarks.jsonl`` -- a separate channel from the checklist's own
+    #: ``remarks``, rendered under its own heading.
+    owner_remarks: list[str] = field(default_factory=list)
     #: Chat-viewer URL for the managed session itself (the live one), when the
     #: lane's binding records a native session id.
     managed_href: str | None = None
@@ -578,6 +582,11 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
     uptime, uptime_tone = _lane_uptime(ws_path, slug, status)
     journal = storage.load_run_request(TaskPaths(task_dir))
     user_brief = (journal or {}).get("brief") or None
+    try:
+        owner_remarks = storage.read_owner_remarks(TaskPaths(task_dir))
+    except Exception:
+        # The page never fails on a diagnostic read.
+        owner_remarks = []
 
     return TaskDetail(
         slug=slug,
@@ -597,6 +606,7 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
         user_brief=user_brief,
         active_step_ids=active_step_ids,
         step_artifacts=_step_artifacts(ws_path, steps),
+        owner_remarks=owner_remarks,
         managed_href=_managed_transcript_href(task_dir),
         operator_href=_operator_transcript_href(ws_path, slug, task_dir),
         manager_href=_manager_transcript_href(task_dir),

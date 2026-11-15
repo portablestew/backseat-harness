@@ -63,7 +63,15 @@ _REJECTION_RE = re.compile(r"The model '([^']+)' is not available")
 
 class KiroProvider(Provider):
     name = "kiro"
-    history_provider = "kiro_cli"
+    #: Where kiro-cli's own sessions are listed. kiro-cli 3.x (the V3 agent,
+    #: live-validated on 3.3.0) writes `sess_<uuid>` session dirs under
+    #: `~/.kiro/sessions/<workspace-hash>/` plus `~/.kiro/sessions/cli/<id>.history`
+    #: sidecars, which chat-mother-forker lists under `kiro_ide_v2` -- the 2.x
+    #: `kiro_cli` store (`sessions/cli/<uuid>.jsonl`) is no longer where fresh
+    #: sessions land. Sizing, compaction forks, the session-id fallback and the
+    #: Ask resume lookup all scope their reads through this name, so it must
+    #: name the store the installed CLI writes; re-check on a kiro-cli upgrade.
+    history_provider = "kiro_ide_v2"
     list_models_command = "kiro-cli chat --list-models"
 
     def build_command(self, spec: SpawnSpec) -> list[str]:

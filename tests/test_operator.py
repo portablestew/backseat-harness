@@ -482,6 +482,49 @@ def test_prompt_omits_the_note_section_when_there_is_no_note():
     assert "the owner's answer" not in out
 
 
+def test_prompt_renders_owner_remarks_with_precedence():
+    """steer's remarks are the owner's standing words, riding every call."""
+    inputs = ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(), managed_fork="fork",
+        outcome=None, iteration=1, task_dir=".backseat/tasks/t",
+        owner_remarks=["Keep the shared budget.", "Now split it."],
+    )
+    out = build_prompt(inputs)
+    assert "## Owner remarks" in out
+    assert "Keep the shared budget." in out
+    assert "Now split it." in out
+    assert "the most recent remark wins" in out
+    # Oldest first, so the most recent word reads last.
+    assert out.index("Keep the shared budget.") < out.index("Now split it.")
+    # The section follows the owner-brief slot, after the goal-prompt.
+    assert out.index("## Goal-prompt") < out.index("## Owner remarks")
+
+
+def test_prompt_omits_the_owner_remarks_section_when_none_exist():
+    inputs = ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(), managed_fork="",
+        outcome=None, iteration=0, task_dir=".backseat/tasks/t",
+    )
+    assert "Owner remarks" not in build_prompt(inputs)
+
+
+def test_prompt_inlines_only_recent_owner_remarks_and_points_at_the_file():
+    """Older remarks stay in owner-remarks.jsonl; the section says where."""
+    remarks = [f"remark-{i:02d}" for i in range(12)]
+    inputs = ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(), managed_fork="",
+        outcome=None, iteration=0, task_dir=".backseat/tasks/t",
+        owner_remarks=remarks,
+    )
+    out = build_prompt(inputs)
+    assert "remark-11" in out
+    assert "remark-02" in out
+    assert "remark-00" not in out
+    assert "remark-01" not in out
+    assert "..[2 earlier remarks omitted" in out
+    assert "owner-remarks.jsonl" in out
+
+
 def test_prompt_never_clips_the_question_or_the_note():
     """The question is 1,129 chars in practice; clipping it defeats the point."""
     long_question = "Which model id? " * 200

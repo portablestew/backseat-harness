@@ -9,6 +9,10 @@ Operator sessions carry their own, UUID-free tag: ``<meta>OPERATOR SESSION
 <slug> <phase></meta>``. It marks a stored session as an operator's so session
 search can filter them out, without ever matching the task's root-UUID marker
 search (see ``redact`` for why that matters).
+
+Ask sessions -- the advisory session on one task's current state -- carry the
+same kind of tag: ``<meta>ASK SESSION <slug></meta>``, UUID-free by the same
+contract, recognizable as an Ask and never as a managed generation.
 """
 
 from __future__ import annotations
@@ -54,6 +58,36 @@ def parse_operator_marker(text: str) -> str | None:
 
 def new_root_uuid() -> str:
     return str(uuid.uuid4())
+
+
+# Ask session tag: one slug token only -- the task the session advises on. Same
+# token rule as the operator tag, so a description of the tag (the ``...``
+# elision the docs use) never matches, and UUID-free by the same contract: an
+# Ask session must never match the task's root-UUID marker search.
+ASK_SESSION_RE = re.compile(rf"<meta>ASK SESSION[ \t]+{_OPERATOR_TOKEN}[ \t]*</meta>")
+
+_ASK_SLUG_RE = re.compile(rf"<meta>ASK SESSION[ \t]+({_OPERATOR_TOKEN})")
+
+
+def parse_ask_marker(text: str) -> str | None:
+    """Extract the task slug from an ask session marker, or None.
+
+    Only a real token parses, per ``ASK_SESSION_RE``: a quoted or elided form
+    such as ``<meta>ASK SESSION ...</meta>`` is a description of the marker,
+    not a marker.
+    """
+    m = _ASK_SLUG_RE.search(text)
+    return m.group(1) if m else None
+
+
+def format_ask_marker(slug: str) -> str:
+    """Return the ask session tag: ``<meta>ASK SESSION <slug></meta>``.
+
+    UUID-free by the operator tag's contract (see the module docstring): the
+    Ask session is stored by the same CLI as the managed agent, so it must
+    never match the task's root-UUID marker search.
+    """
+    return f"<meta>ASK SESSION {slug}</meta>"
 
 
 def format_marker(root_uuid: str, generation: int) -> str:

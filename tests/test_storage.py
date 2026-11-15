@@ -250,3 +250,55 @@ def test_unreadable_run_request_loads_as_none(config):
 
 def test_clear_run_request_without_a_journal_is_a_no_op(config):
     storage.clear_run_request(config.task_paths("t1"))
+
+
+# --- owner remarks: the steer command's append-only channel ---
+
+
+def test_owner_remarks_append_and_read_back_oldest_first(config):
+    paths = config.task_paths("t1")
+    storage.append_owner_remark(paths, "Keep the shared budget.", at=1_750_000_000.0)
+    storage.append_owner_remark(paths, "Now split it.", at=1_750_000_060.0)
+    assert storage.read_owner_remarks(paths) == [
+        "Keep the shared budget.",
+        "Now split it.",
+    ]
+
+
+def test_owner_remarks_missing_file_reads_empty(config):
+    assert storage.read_owner_remarks(config.task_paths("missing")) == []
+
+
+def test_owner_remarks_multiline_text_stays_one_jsonl_line(config):
+    import json
+
+    paths = config.task_paths("t1")
+    storage.append_owner_remark(paths, "line one\nline two", at=1_750_000_000.0)
+    lines = paths.owner_remarks.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["text"] == "line one\nline two"
+    assert storage.read_owner_remarks(paths) == ["line one\nline two"]
+
+
+def test_owner_remarks_record_a_readable_timestamp(config):
+    import datetime
+    import json
+
+    paths = config.task_paths("t1")
+    storage.append_owner_remark(paths, "hi", at=1_750_000_000.0)
+    row = json.loads(paths.owner_remarks.read_text(encoding="utf-8").splitlines()[0])
+    assert row["at"] == 1_750_000_000.0
+    local = datetime.datetime.fromisoformat(row["at_local"])
+    assert local.utcoffset() is not None
+    assert abs(local.timestamp() - 1_750_000_000.0) < 1.0
+
+
+def test_owner_remarks_skip_lines_that_do_not_parse(config):
+    """One bad record must not take down the reader (operator prompt, task page)."""
+    paths = config.task_paths("t1")
+    paths.root.mkdir(parents=True, exist_ok=True)
+    paths.owner_remarks.write_text(
+        '{"at": 1.0, "text": "kept"}\n{not json}\n["not", "an", "object"]\n',
+        encoding="utf-8",
+    )
+    assert storage.read_owner_remarks(paths) == ["kept"]
