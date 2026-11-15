@@ -1,15 +1,16 @@
 """Workspace file route (docs 2-plan §A 3c): ``GET /ws/<ws_id>/files/<path>``.
 
-Serves files inside a registered workspace to the browser -- download-or-view,
-with ``?download=1`` forcing attachment; content bytes are never transformed
-(D4/C4). The task lane is deliberately uninvolved (S2). Directories get a
-default HTML listing (D6). Only workspace-relative paths are accepted: a
-rooted, drive-qualified or UNC candidate is refused lexically, before any
-filesystem call (C1, review F1); anything that resolves outside the workspace
-root, does not exist, or is neither file nor directory is one indistinguishable
-404 (C1, review R4/R14). Every served response carries the §A 3d hardening
-headers; HTML/SVG/XML files additionally the provisional S3 CSP (§A 3d, proven
-in 4b).
+Serves files inside a registered workspace to the browser -- every response
+displays inline (7a owner brief): no ``Content-Disposition: attachment`` on any
+file response, whatever query params are sent; downloading stays the browser's
+own save affordance (C4). Content bytes are never transformed. The task lane is
+deliberately uninvolved (S2). Directories get a default HTML listing (D6). Only
+workspace-relative paths are accepted: a rooted, drive-qualified or UNC
+candidate is refused lexically, before any filesystem call (C1, review F1);
+anything that resolves outside the workspace root, does not exist, or is
+neither file nor directory is one indistinguishable 404 (C1, review R4/R14).
+Every served response carries the §A 3d hardening headers; HTML/SVG/XML files
+additionally the provisional S3 CSP (§A 3d, proven in 4b).
 """
 
 from __future__ import annotations
@@ -29,14 +30,38 @@ router = APIRouter()
 _TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
 templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
 
-#: A few common content types mapped by extension (D5). Markdown's
-#: ``text/markdown`` is the goal's revocable default: correct typing, with
-#: rendering left to the client (browsers that cannot render it download it).
+#: A few common content types mapped by extension (D5). Markdown serves as
+#: ``text/plain`` per the 7a owner brief (inline viewing beats semantic
+#: typing: Chrome downloads ``text/markdown``, so it was the wrong default),
+#: and the text-source extensions a reviewer clicks from a raw listing
+#: (``.py``, ``.jsonl``, configs, ...) join it so they display in the tab
+#: instead of downloading. Renderable binary types (images, PDF) keep their
+#: real types; anything else stays ``application/octet-stream``.
 _CONTENT_TYPES = {
-    ".md": "text/markdown; charset=utf-8",
-    ".markdown": "text/markdown; charset=utf-8",
-    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/plain; charset=utf-8",
+    ".markdown": "text/plain; charset=utf-8",
+    ".py": "text/plain; charset=utf-8",
+    ".pyw": "text/plain; charset=utf-8",
+    ".jsonl": "text/plain; charset=utf-8",
+    ".ndjson": "text/plain; charset=utf-8",
     ".log": "text/plain; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".toml": "text/plain; charset=utf-8",
+    ".ini": "text/plain; charset=utf-8",
+    ".cfg": "text/plain; charset=utf-8",
+    ".env": "text/plain; charset=utf-8",
+    ".yml": "text/plain; charset=utf-8",
+    ".yaml": "text/plain; charset=utf-8",
+    ".csv": "text/plain; charset=utf-8",
+    ".tsv": "text/plain; charset=utf-8",
+    ".rst": "text/plain; charset=utf-8",
+    ".sh": "text/plain; charset=utf-8",
+    ".bat": "text/plain; charset=utf-8",
+    ".cmd": "text/plain; charset=utf-8",
+    ".ps1": "text/plain; charset=utf-8",
+    ".sql": "text/plain; charset=utf-8",
+    ".diff": "text/plain; charset=utf-8",
+    ".patch": "text/plain; charset=utf-8",
     ".html": "text/html; charset=utf-8",
     ".htm": "text/html; charset=utf-8",
     ".svg": "image/svg+xml",
@@ -88,22 +113,17 @@ def _not_found() -> HTMLResponse:
     return HTMLResponse("Not found", status_code=404)
 
 
-def _attachment_disposition(name: str) -> str:
-    """RFC 6266/5987 disposition: quoted name when ASCII-safe, ``filename*``
-    (percent-encoded UTF-8) otherwise, so non-ASCII names survive the header."""
-    if name.isascii() and '"' not in name and "\\" not in name:
-        return f'attachment; filename="{name}"'
-    return f"attachment; filename*=UTF-8''{quote(name, safe='')}"
+def _file_response(candidate: Path) -> FileResponse:
+    """Serve file bytes with an extension-mapped type, always inline (7a).
 
-
-def _file_response(candidate: Path, request: Request) -> FileResponse:
-    """Serve file bytes with an extension-mapped type; ``?download=1`` makes
-    the browser download instead of render (D4)."""
+    No ``Content-Disposition`` is ever set: the browser renders what it can
+    and offers its own save for the rest. The superseded ``?download=1``
+    forcing is gone -- D4's download half stays reachable through that save
+    affordance (C4), which is the client's concern.
+    """
     media_type = _CONTENT_TYPES.get(candidate.suffix.lower(), _DEFAULT_CONTENT_TYPE)
-    headers = _isolation_headers(media_type)
-    if request.query_params.get("download") == "1":
-        headers["Content-Disposition"] = _attachment_disposition(candidate.name)
-    return FileResponse(candidate, media_type=media_type, headers=headers)
+    return FileResponse(candidate, media_type=media_type,
+                        headers=_isolation_headers(media_type))
 
 
 def _directory_response(
@@ -156,7 +176,7 @@ def serve_file(request: Request, ws_id: int, path: str = ""):
         return _not_found()
     try:
         if candidate.is_file():
-            return _file_response(candidate, request)
+            return _file_response(candidate)
         if candidate.is_dir():
             return _directory_response(request, ws_id, ws_path, candidate)
     except OSError:

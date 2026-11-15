@@ -1,5 +1,6 @@
 """Workspace file route tests (docs 2-plan §A 3c): containment (C1), content
-types (D5), default directory rendering (D6), download-or-view (D4).
+types (D5), default directory rendering (D6), inline serving (D4 per the 7a
+owner brief: no attachment response ever; text sources display in the tab).
 
 Hermetic like tests/test_web.py: no live server; FastAPI TestClient against
 real statuses, headers, and bodies. Escape refusals use outside files that
@@ -78,12 +79,22 @@ def test_empty_path_serves_the_workspace_root(workspace: Path):
 @pytest.mark.parametrize(
     ("name", "content_type"),
     [
-        ("README.md", "text/markdown; charset=utf-8"),
-        ("notes.markdown", "text/markdown; charset=utf-8"),
+        # 7a brief: markdown serves the text/plain family so Chrome displays
+        # it inline (text/markdown made Chrome download it).
+        ("README.md", "text/plain; charset=utf-8"),
+        ("notes.markdown", "text/plain; charset=utf-8"),
+        # The text-source classes a reviewer clicks from a raw listing.
+        ("app.py", "text/plain; charset=utf-8"),
+        ("ledger.jsonl", "text/plain; charset=utf-8"),
         ("run.log", "text/plain; charset=utf-8"),
+        ("config.toml", "text/plain; charset=utf-8"),
+        ("notes.txt", "text/plain; charset=utf-8"),
+        # Renderable binary types keep their real types; json views inline.
+        ("img.png", "image/png"),
+        ("report.pdf", "application/pdf"),
+        ("data.json", "application/json"),
         ("style.css", "text/css; charset=utf-8"),
         ("app.js", "text/javascript; charset=utf-8"),
-        ("img.png", "image/png"),
         ("pic.svg", "image/svg+xml"),
         ("data.xml", "application/xml"),
         ("page.html", "text/html; charset=utf-8"),
@@ -109,31 +120,35 @@ def test_file_bytes_are_never_transformed(workspace: Path):
     assert resp.content == payload
 
 
-# --- download-or-view (D4, review R5) -------------------------------------------
+# --- inline serving (D4 per the 7a owner brief): no attachment ever --------------
 
 
-def test_download_param_forces_attachment(workspace: Path):
+@pytest.mark.parametrize("name", ["README.md", "app.py", "ledger.jsonl", "img.png"])
+def test_download_param_never_makes_a_file_an_attachment(workspace: Path, name: str):
+    """7a: files are never served as downloads/attachments. The superseded
+    ``?download=1`` forcing is gone -- the parameter is ignored and the same
+    bytes come back inline (the browser's own save covers D4's download half)."""
     ws_id = _register(workspace)
-    (workspace / "README.md").write_text("# hi", encoding="utf-8")
-    resp = _client().get(f"/ws/{ws_id}/files/README.md", params={"download": "1"})
-    assert resp.status_code == 200
-    assert resp.headers["content-disposition"] == 'attachment; filename="README.md"'
-    # Without the parameter the same file is inline: view, not download.
-    inline = _client().get(f"/ws/{ws_id}/files/README.md")
-    assert "content-disposition" not in inline.headers
+    (workspace / name).write_bytes(b"payload")
+    forced = _client().get(f"/ws/{ws_id}/files/{name}", params={"download": "1"})
+    assert forced.status_code == 200
+    assert "content-disposition" not in forced.headers
+    assert forced.content == b"payload"
+    plain = _client().get(f"/ws/{ws_id}/files/{name}")
+    assert plain.status_code == 200
+    assert "content-disposition" not in plain.headers
 
 
-def test_non_ascii_download_name_uses_rfc5987(workspace: Path):
+def test_non_ascii_name_never_carries_a_disposition(workspace: Path):
+    """7a: the RFC 5987 attachment encoding is gone with the forcing; a
+    non-ASCII name is served exactly like any other file -- inline, headerless."""
     ws_id = _register(workspace)
     name = "café — naïve.txt"
     (workspace / name).write_text("x", encoding="utf-8")
-    resp = _client().get(
-        f"/ws/{ws_id}/files/{quote(name)}", params={"download": "1"}
-    )
+    resp = _client().get(f"/ws/{ws_id}/files/{quote(name)}", params={"download": "1"})
     assert resp.status_code == 200
-    assert resp.headers["content-disposition"] == (
-        "attachment; filename*=UTF-8''caf%C3%A9%20%E2%80%94%20na%C3%AFve.txt"
-    )
+    assert "content-disposition" not in resp.headers
+    assert resp.content == b"x"
 
 
 # --- isolation headers (S3, docs 2-plan §A 3d) -----------------------------------
@@ -181,15 +196,18 @@ def test_non_document_types_get_base_hardening_without_the_csp(
     assert resp.headers["referrer-policy"] == "no-referrer"
 
 
-def test_download_keeps_attachment_disposition_and_the_hardening(workspace: Path):
+def test_hardening_holds_and_no_disposition_with_download_param(workspace: Path):
+    """The hardening trio is unconditional, and the superseded ``?download=1``
+    adds nothing -- in particular never an attachment disposition (7a)."""
     ws_id = _register(workspace)
     (workspace / "page.html").write_text("<p>hi</p>", encoding="utf-8")
     resp = _client().get(f"/ws/{ws_id}/files/page.html", params={"download": "1"})
     assert resp.status_code == 200
-    assert resp.headers["content-disposition"] == 'attachment; filename="page.html"'
+    assert resp.headers["content-security-policy"] == _CSP
     assert resp.headers["x-content-type-options"] == "nosniff"
     assert resp.headers["cache-control"] == "no-store"
     assert resp.headers["referrer-policy"] == "no-referrer"
+    assert "content-disposition" not in resp.headers
 
 
 def test_directory_listing_is_hardened_but_not_sandboxed(workspace: Path):
