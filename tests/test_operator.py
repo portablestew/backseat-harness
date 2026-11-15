@@ -2,11 +2,22 @@ import pytest
 
 from backseat_harness.checklist import Checklist
 from backseat_harness.models import TurnOutcome, VerdictKind
-from backseat_harness.operator import ReviewInputs, build_prompt, parse_verdict
+from backseat_harness.operator import (
+    ReviewInputs,
+    build_prompt,
+    load_persona,
+    parse_verdict,
+)
 
 
 def _outcome(exit_code=0, timed_out=False):
     return TurnOutcome(exit_code=exit_code, timed_out=timed_out, duration_s=1.0)
+
+
+def _flat(text: str) -> str:
+    """The text with all whitespace runs collapsed, so a phrase is findable
+    across the template's source line breaks."""
+    return " ".join(text.split())
 
 
 @pytest.mark.parametrize(
@@ -206,6 +217,99 @@ def test_response_format_documents_the_model_field():
     )
     prompt = build_prompt(inputs)
     assert '"model": "slot name from the Model slots section' in prompt
+
+
+# --- artifacts on the operator surface (docs 2-plan §A 3b) ----------------------
+
+
+def test_response_format_carries_artifacts_on_a_step():
+    """D15: the verdict format shows an empty artifacts array on the example
+    step, inside checklist_update and before remarks."""
+    inputs = ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(), managed_fork="fork",
+        outcome=_outcome(), iteration=1,
+    )
+    prompt = build_prompt(inputs)
+    assert '"artifacts": []' in prompt
+    assert (
+        prompt.index('"step-id"')
+        < prompt.index('"artifacts": []')
+        < prompt.rindex('"remarks"')
+    )
+
+
+def test_format_guidance_recommends_on_disk_artifacts():
+    """D2 (format half): the response-format guidance names the artifact kinds
+    and the at-least-one-per-completed-step recommendation."""
+    inputs = ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(), managed_fork="fork",
+        outcome=_outcome(), iteration=1,
+    )
+    prompt = build_prompt(inputs)
+    flat = _flat(prompt)
+    assert "reports, screenshots, source files" in flat
+    assert "at least one per completed step" in flat
+
+
+def test_persona_recommends_on_disk_artifacts():
+    """D2 (persona half): the standing guidance carries the same shape."""
+    flat = _flat(load_persona())
+    assert "reports, screenshots, source files" in flat
+    assert "at least one per completed step" in flat
+
+
+def test_render_checklist_omits_artifacts_entirely():
+    """D8: no step's artifacts reach the rendered checklist, whatever the
+    status (done steps collapse via DONE_STEP_FIELDS; the rest are filtered)."""
+    from backseat_harness.operator import render_checklist
+
+    cl = Checklist(
+        steps={
+            "1-active": {"title": "A", "status": "active", "artifacts": ["active.md"]},
+            "2-done": {"title": "D", "status": "done", "artifacts": ["done.md"]},
+            "3-cancel": {"title": "C", "status": "cancelled", "artifacts": ["gone.md"]},
+        },
+        remarks=[],
+    )
+    out = render_checklist(cl, ".backseat/tasks/t")
+    assert "artifacts" not in out
+    for value in ("active.md", "done.md", "gone.md"):
+        assert value not in out
+
+
+def test_prompt_carries_no_stored_artifact_strings():
+    """D8 end to end: the built prompt still shows the format field (D15) but
+    never a stored artifact string."""
+    cl = Checklist(
+        steps={
+            "1": {"title": "T", "status": "blocked", "artifacts": ["x.md", "shot.png"]}
+        },
+        remarks=[],
+    )
+    inputs = ReviewInputs(
+        goal_prompt="Goal", checklist=cl, managed_fork="fork",
+        outcome=_outcome(), iteration=1, task_dir=".backseat/tasks/t",
+    )
+    prompt = build_prompt(inputs)
+    assert "x.md" not in prompt
+    assert "shot.png" not in prompt
+    assert '"artifacts": []' in prompt
+
+
+def test_no_artifact_text_declares_optional_or_reports_validity():
+    """D10/D14/D15: no line mentioning artifacts says they are optional, and
+    nothing checks or warns about their existence or validity."""
+    inputs = ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(), managed_fork="fork",
+        outcome=_outcome(), iteration=1,
+    )
+    for text in (build_prompt(inputs), load_persona()):
+        artifact_lines = [ln for ln in text.splitlines() if "artifact" in ln.lower()]
+        assert artifact_lines  # the guidance is present on both surfaces
+        for line in artifact_lines:
+            low = line.lower()
+            for banned in ("optional", "missing", "invalid", "valid", "exist", "warn"):
+                assert banned not in low, (banned, line)
 
 
 def test_persona_ships_with_package():

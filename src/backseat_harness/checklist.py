@@ -9,6 +9,8 @@ their status but can *never* erase history:
 * ``null`` values are stripped before merge (RFC 7396 would treat them as
   deletes; we forbid deletes).
 * Per-step fields are whitelisted; unknown fields are dropped.
+* ``artifacts`` merges by ordered union-append with dedupe, never replace: a
+  later verdict appends to the stored list and can never erase it.
 * Status may be set to any valid value (``pending``, ``active``, ``blocked``,
   ``done``, ``cancelled``); there is no forward-only ordering, so the operator
   can move a step back to redo it. Invalid statuses are ignored.
@@ -31,7 +33,10 @@ from backseat_harness import storage
 # and merges it without any semantics of its own. ``updated_at`` is
 # harness-owned: ``merge_update`` stamps it from the harness clock whenever a
 # step's content actually changes, and an incoming value is ignored.
-STEP_FIELDS = {"title", "status", "notes", "evidence", "updated_at", "model"}
+# ``artifacts`` names the step's on-disk work products (docs 2-plan §A 3a); it
+# unions on merge (see ``_union_append_artifacts``) and its entries are validated
+# as non-empty strings only -- no path-shape or existence check anywhere.
+STEP_FIELDS = {"title", "status", "notes", "evidence", "updated_at", "model", "artifacts"}
 
 # Valid per-step statuses. There is no ordering: the operator may move a step
 # to any of these freely, including back to redo it. ``cancelled`` is the
@@ -71,6 +76,29 @@ def _strip_nulls(obj: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in obj.items() if v is not None}
 
 
+def _union_append_artifacts(existing: Any, incoming: Any) -> list[Any]:
+    """Ordered union-append with dedupe for a step's ``artifacts`` list.
+
+    The union is computed *from* ``existing`` (coerced to ``[]`` when it is not
+    a list at all) so a verdict that resends a step without ``artifacts`` -- or
+    the operator, who can never see the stored list -- cannot erase what a
+    closed step already recorded. Stored entries are kept verbatim; filtering
+    them would itself be an erase. Incoming entries are appended in order, kept
+    only when they are non-empty strings, and deduped against what is already
+    there by exact equality. ``null`` never reaches here (``_strip_nulls``
+    strips it first), so ``null`` never deletes.
+    """
+    if not isinstance(existing, list):
+        existing = []
+    merged = list(existing)
+    if not isinstance(incoming, list):
+        return merged
+    for value in incoming:
+        if isinstance(value, str) and value and value not in merged:
+            merged.append(value)
+    return merged
+
+
 def merge_update(
     current: Checklist, update: dict[str, Any], *, now: float | None = None
 ) -> Checklist:
@@ -79,6 +107,10 @@ def merge_update(
     Returns a new Checklist; never mutates ``current`` in place. Rejects nothing
     hard here (the loop treats a bad verdict as a 'problem'); instead it applies
     only the safe subset so a malformed delta cannot corrupt the file.
+
+    ``artifacts`` is the one per-step field that does not replace: it unions
+    (ordered, deduped, see ``_union_append_artifacts``), so a later verdict
+    appends to the stored list and can never erase it.
 
     ``updated_at`` belongs to the harness, not the operator: every step whose
     content this delta actually changes gets the current harness time, while a
@@ -103,7 +135,13 @@ def merge_update(
             )
             existing = steps.get(step_id, {})
             merged = dict(existing)
+            # docs 2-plan §A 3a (review R13): pop artifacts before the wholesale
+            # update, or replace semantics sneak back in through it.
+            incoming_artifacts = incoming.pop("artifacts", None)
             merged.update(incoming)
+            union = _union_append_artifacts(existing.get("artifacts"), incoming_artifacts)
+            if union or "artifacts" in existing:
+                merged["artifacts"] = union
             new_status = merged.get("status", existing.get("status", DEFAULT_STATUS))
             if new_status in STEP_STATUSES:
                 merged["status"] = new_status

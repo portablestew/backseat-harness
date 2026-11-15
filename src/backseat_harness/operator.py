@@ -121,6 +121,9 @@ def render_checklist(checklist: Checklist, task_dir: str) -> str:
     checklist into the largest thing in the prompt, and a finished step is the one
     thing the operator has no reason to re-read. ``updated_at`` is harness
     bookkeeping the operator neither reads nor writes, so it is dropped too.
+    ``artifacts`` is the human reviewer's surface (the task page), not the
+    operator's: dropped here for every status, which is exactly why the merge
+    must union-append rather than replace (docs 2-plan §A 3b).
     """
     steps = {}
     for step_id, step in checklist.steps.items():
@@ -130,7 +133,7 @@ def render_checklist(checklist: Checklist, task_dir: str) -> str:
         steps[step_id] = {
             key: (_clip(value) if isinstance(value, str) else value)
             for key, value in step.items()
-            if key != "updated_at"
+            if key not in ("updated_at", "artifacts")
         }
     remarks = [_clip(r) for r in checklist.remarks[-CHECKLIST_RECENT_REMARKS:]]
     hidden = len(checklist.remarks) - len(remarks)
@@ -388,6 +391,7 @@ Respond with a SINGLE JSON object and nothing after it:
         "title": "short description (required when adding a step)",
         "status": "pending|active|done|blocked|cancelled",
         "evidence": "what you verified, for done steps",
+        "artifacts": [],
         "notes": "optional",
         "model": "slot name from the Model slots section (`default` when none matches)"
       }}
@@ -396,6 +400,9 @@ Respond with a SINGLE JSON object and nothing after it:
   }},
   "notes": "one line for the ledger; for ask_human, the question for the human"
 }}
+
+Fill each step's `artifacts` array with its on-disk work products — reports,
+screenshots, source files — and leave at least one per completed step.
 
 Verdicts: `continue` = the next prompt moves the work forward (including
 revisions and clarifications); `problem` = the turn failed or regressed and the

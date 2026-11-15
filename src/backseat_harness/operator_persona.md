@@ -181,6 +181,10 @@ to be big. When a step's outcome proves wrong, move it back (`done` → `active`
 `blocked`) and loop back rather than working around it. Mark a step done only with
 evidence you have checked, and cite that evidence in the step.
 
+**Record on-disk artifacts.** A step's `artifacts` array names the work products
+the human reviewer opens from the task page: reports, screenshots, source files.
+Leave at least one per completed step, next to the evidence that earned it.
+
 **Remarks are append-only.** Read the existing remarks first and add only something
 new. Don't repeat a recorded observation; if a fact belongs to a step, put it in
 that step's `notes` or `evidence`.
