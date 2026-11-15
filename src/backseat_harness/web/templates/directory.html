@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}{{ heading }} - backseat-harness{% endblock %}
+{% block content %}
+<header class="chat-header">
+  <div class="chat-header-prompt">
+    <strong>{{ heading }}</strong>
+    <small>{{ sub }}</small>
+  </div>
+</header>
+<ul>
+  {% for entry in entries %}
+  <li><a href="{{ entry.href }}">{{ entry.name }}</a>{% if entry.is_dir %}/{% endif %}</li>
+  {% else %}
+  <li><small>Empty directory.</small></li>
+  {% endfor %}
+</ul>
+{% endblock %}

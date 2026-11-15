@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from fastapi import FastAPI
 
 from backseat_harness.web.routes import chat as chat_routes
+from backseat_harness.web.routes import files as files_routes
 from backseat_harness.web.routes import index as index_routes
 from backseat_harness.web.routes import search as search_routes
 from backseat_harness.web.routes import shell as shell_routes
@@ -26,6 +27,7 @@ def create_app(port: int = 8090, extra_hosts: Iterable[str] = ()) -> FastAPI:
     app.add_middleware(HostOriginAllowlistMiddleware, port=port, extra_hosts=tuple(extra_hosts))
     app.include_router(index_routes.router)
     app.include_router(workspace_routes.router)
+    app.include_router(files_routes.router)
     app.include_router(search_routes.router)
     app.include_router(task_routes.router)
     app.include_router(chat_routes.router)
