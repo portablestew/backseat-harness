@@ -5336,6 +5336,14 @@ def test_task_page_raw_link_opens_the_lane_directory(workspace: Path):
         assert page.status_code == 200, page.text
         href = f"/ws/{ws_id}/files/.backseat/tasks/raw-lane/"
         assert f'href="{href}"' in page.text
+        # 7b (brief item 1): the raw link lives in its own 'Raw files' section
+        # at page end -- exactly one raw-link paragraph, under its own
+        # heading, past the checklist table (nothing raw-link-like left in the
+        # Checklist section).
+        assert page.text.count('class="raw-link"') == 1
+        raw_i = page.text.index('class="raw-link"')
+        assert page.text.index("<h4>Raw files</h4>") < raw_i
+        assert raw_i > page.text.rindex("</table>")
 
         listing = client.get(href)
         assert listing.status_code == 200

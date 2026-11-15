@@ -274,10 +274,6 @@
 
 <section>
   <h4>Checklist</h4>
-  {# D7: the automatic "raw" view of this lane's own directory, so the
-     checklist, ledger, docs and logs are one click away. Trailing slash: the
-     bare path is a 307 to the directory listing (review R6). #}
-  <p class="raw-link"><a href="/ws/{{ ws_id }}/files/.backseat/tasks/{{ task.slug }}/">Raw files</a> <small>checklist, ledger, docs, logs</small></p>
   {% if task.checklist %}
   <table class="data-table">
     <thead>
@@ -362,4 +358,12 @@
   {% endfor %}
 </div>
 {% endif %}
+
+<section>
+  <h4>Raw files</h4>
+  {# D7 (7b): this lane's own directory — checklist, ledger, docs and logs —
+     in its own section at page end (turn-20 brief). Trailing slash: the bare
+     path is a 307 to the directory listing (review R6). #}
+  <p class="raw-link"><a href="/ws/{{ ws_id }}/files/.backseat/tasks/{{ task.slug }}/">Raw files</a> <small>checklist, ledger, docs, logs</small></p>
+</section>
 {% endblock %}
