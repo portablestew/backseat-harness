@@ -176,6 +176,12 @@
         <td>Provider</td>
         <td>{{ task.provider }}</td>
       </tr>
+      {% if task.active_step_ids %}
+      <tr>
+        <td>Active</td>
+        <td>{{ task.active_step_ids | join(", ") }}</td>
+      </tr>
+      {% endif %}
       <tr>
         <td>Iteration</td>
         <td>{{ task.iteration }}</td>

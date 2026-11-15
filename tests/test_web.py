@@ -4603,12 +4603,12 @@ def test_status_other_states_keep_their_own_label(workspace: Path, status, badge
         (59, "0 min"),
         (60, "1 min"),
         (3599, "59 min"),
-        (3600, "1:00"),
-        (3847, "1:04"),
-        (86399, "23:59"),
-        (86400, "1 day, 0:00"),
-        (100020, "1 day, 3:47"),
-        (272820, "3 days, 3:47"),
+        (3600, "1h 00m"),
+        (3847, "1h 04m"),
+        (86399, "23h 59m"),
+        (86400, "1 day, 0h 00m"),
+        (100020, "1 day, 3h 47m"),
+        (272820, "3 days, 3h 47m"),
     ],
 )
 def test_format_uptime_thresholds(seconds, text):
@@ -4640,10 +4640,10 @@ def test_uptime_is_up_while_the_recorded_harness_is_live(monkeypatch, workspace:
 
     detail = task_service.load_task(workspace, "live-lane")
     assert detail is not None
-    assert (detail.uptime, detail.uptime_tone) == ("2:05", "up")
+    assert (detail.uptime, detail.uptime_tone) == ("2h 05m", "up")
     with _client() as client:
         page = client.get(f"/ws/{ws_id}/tasks/live-lane")
-    assert '<span class="uptime" data-status="up">2:05</span>' in page.text
+    assert '<span class="uptime" data-status="up">2h 05m</span>' in page.text
 
 
 def test_uptime_reads_not_running_for_a_continue_lane_with_no_harness(workspace: Path):
@@ -4706,6 +4706,95 @@ def test_status_table_lists_uptime_first_and_user_brief_last(workspace: Path):
     assert positions == sorted(positions)
 
 
+def test_task_status_table_lists_active_checklist_step_ids(workspace: Path):
+    """QA 1-3: the Active row sits directly under Provider, lists the checklist
+    table's step IDs in checklist order joined with ", " -- the same IDs the
+    Checklist table's ID column shows -- and counts only ``active`` steps, as
+    one row."""
+    _write_lane(workspace, "active-lane", status="continue", updated_at=1_700_000_000.0)
+    lane = workspace / ".backseat" / "tasks" / "active-lane"
+    (lane / "checklist.json").write_text(
+        json.dumps(
+            {
+                "steps": {
+                    "1-plan": {"title": "Plan", "status": "done"},
+                    "2-build": {"title": "Build", "status": "active"},
+                    "3-qa": {"title": "QA", "status": "blocked"},
+                    "4-test": {"title": "Test", "status": "active"},
+                    "5-cancelled": {"title": "Cancel", "status": "cancelled"},
+                },
+                "remarks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ws_id = _register_workspace(workspace)
+
+    detail = task_service.load_task(workspace, "active-lane")
+    assert detail is not None
+    assert detail.active_step_ids == ["2-build", "4-test"]
+
+    with _client() as client:
+        text = client.get(f"/ws/{ws_id}/tasks/active-lane").text
+    meta_start = text.index('<table class="task-meta">')
+    meta = text[meta_start : text.index("</table>", meta_start)]
+
+    # QA 1: directly under Provider, above Iteration.
+    assert (
+        meta.index("<td>Provider</td>")
+        < meta.index("<td>Active</td>")
+        < meta.index("<td>Iteration</td>")
+    )
+
+    # QA 2: the checklist table's IDs, in checklist order, joined with ", "
+    # -- and each ID really is a Checklist-table ID cell.
+    idx = meta.index("<td>Active</td>")
+    active_row = meta[meta.rindex("<tr", 0, idx) : meta.index("</tr>", idx)]
+    assert "<td>2-build, 4-test</td>" in active_row
+    assert "<td>4-test, 2-build</td>" not in meta
+    cl_start = text.index('<table class="data-table">')
+    checklist = text[cl_start : text.index("</table>", cl_start)]
+    assert "<td>2-build</td>" in checklist
+    assert "<td>4-test</td>" in checklist
+
+    # QA 3: only the ``active`` status counts, as one row.
+    active_cell = active_row[active_row.index("<td>2-build") :]
+    for excluded in ("1-plan", "3-qa", "5-cancelled"):
+        assert f"<td>{excluded}</td>" not in active_cell
+    assert meta.count("<td>Active</td>") == 1
+
+
+def test_task_status_table_omits_active_row_without_active_steps(workspace: Path):
+    """QA 4: with no ``active`` step the Status table renders exactly as it did
+    before this feature -- no Active row at all."""
+    _write_lane(workspace, "quiet-lane", status="continue", updated_at=1_700_000_000.0)
+    lane = workspace / ".backseat" / "tasks" / "quiet-lane"
+    (lane / "checklist.json").write_text(
+        json.dumps(
+            {
+                "steps": {
+                    "1-plan": {"title": "Plan", "status": "done"},
+                    "2-build": {"title": "Build", "status": "pending"},
+                    "3-qa": {"title": "QA", "status": "blocked"},
+                },
+                "remarks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ws_id = _register_workspace(workspace)
+
+    detail = task_service.load_task(workspace, "quiet-lane")
+    assert detail is not None
+    assert detail.active_step_ids == []
+
+    with _client() as client:
+        text = client.get(f"/ws/{ws_id}/tasks/quiet-lane").text
+    meta_start = text.index('<table class="task-meta">')
+    meta = text[meta_start : text.index("</table>", meta_start)]
+    assert "<td>Active</td>" not in meta
+
+
 def test_user_brief_row_shows_the_journaled_brief(workspace: Path):
     from backseat_harness import storage
     from backseat_harness.config import TaskPaths
@@ -4752,7 +4841,7 @@ def test_uptime_hides_pid_and_date(monkeypatch, workspace: Path):
         text = client.get(f"/ws/{ws_id}/tasks/pid-lane").text
     idx = text.index("<td>Uptime</td>")
     uptime_row = text[text.rindex("<tr", 0, idx) : text.index("</tr>", idx)]
-    assert "1:04" in uptime_row
+    assert "1h 04m" in uptime_row
     assert "987654" not in text
     assert not re.search(r"\d{4}-\d{2}-\d{2}", uptime_row)
 

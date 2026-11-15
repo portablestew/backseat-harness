@@ -92,19 +92,20 @@ def badge_for(status: TaskStatus | str) -> str:
 def format_uptime(seconds: float) -> str:
     """How long the harness has been up, without a leading word.
 
-    ``0 min`` under an hour, ``H:MM`` under a day, then ``N day(s), H:MM``.
-    Negative input (clock skew) reads as zero.
+    ``0 min`` under an hour, ``Hh MMm`` under a day, then
+    ``N day(s), Hh MMm``. Every form carries its units, so no value reads as
+    two different unit pairs. Negative input (clock skew) reads as zero.
     """
     seconds = max(0, int(seconds))
     if seconds < 3600:
         return f"{seconds // 60} min"
     if seconds < 86400:
         hours, rest = divmod(seconds, 3600)
-        return f"{hours}:{rest // 60:02d}"
+        return f"{hours}h {rest // 60:02d}m"
     days, rest = divmod(seconds, 86400)
     hours, rest = divmod(rest, 3600)
     unit = "" if days == 1 else "s"
-    return f"{days} day{unit}, {hours}:{rest // 60:02d}"
+    return f"{days} day{unit}, {hours}h {rest // 60:02d}m"
 
 
 def run_action_for(task_dir: Path, status: str) -> str:
@@ -433,6 +434,9 @@ class TaskDetail:
     #: The brief of the run in flight, from its run-request.json; None when the
     #: run was bare or there is no journal.
     user_brief: str | None
+    #: The checklist step IDs whose status is ``active``, in checklist order;
+    #: empty when no step is active, so the Status table shows no Active row.
+    active_step_ids: list[str]
     #: Chat-viewer URL for the managed session itself (the live one), when the
     #: lane's binding records a native session id.
     managed_href: str | None = None
@@ -529,6 +533,10 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
         checklist_data = checklist_obj.to_dict()
     except Exception:
         checklist_data = {"steps": {}, "remarks": []}
+    steps = checklist_data.get("steps", {})
+    active_step_ids = [
+        step_id for step_id, step in steps.items() if step.get("status") == "active"
+    ]
 
     uptime, uptime_tone = _lane_uptime(ws_path, slug, status)
     journal = storage.load_run_request(TaskPaths(task_dir))
@@ -545,11 +553,12 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
         generation=generation,
         reason=reason,
         updated_at=updated_at,
-        checklist=checklist_data.get("steps", {}),
+        checklist=steps,
         remarks=checklist_data.get("remarks", []),
         uptime=uptime,
         uptime_tone=uptime_tone,
         user_brief=user_brief,
+        active_step_ids=active_step_ids,
         managed_href=_managed_transcript_href(task_dir),
         operator_href=_operator_transcript_href(ws_path, slug, task_dir),
         manager_href=_manager_transcript_href(task_dir),
