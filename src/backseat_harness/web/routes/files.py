@@ -3,10 +3,13 @@
 Serves files inside a registered workspace to the browser -- download-or-view,
 with ``?download=1`` forcing attachment; content bytes are never transformed
 (D4/C4). The task lane is deliberately uninvolved (S2). Directories get a
-default HTML listing (D6). Anything that resolves outside the workspace root,
-does not exist, or is neither file nor directory is one indistinguishable 404
-(C1, review R4/R14). Every served response carries the §A 3d hardening headers;
-HTML/SVG/XML files additionally the provisional S3 CSP (§A 3d, proven in 4b).
+default HTML listing (D6). Only workspace-relative paths are accepted: a
+rooted, drive-qualified or UNC candidate is refused lexically, before any
+filesystem call (C1, review F1); anything that resolves outside the workspace
+root, does not exist, or is neither file nor directory is one indistinguishable
+404 (C1, review R4/R14). Every served response carries the §A 3d hardening
+headers; HTML/SVG/XML files additionally the provisional S3 CSP (§A 3d, proven
+in 4b).
 """
 
 from __future__ import annotations

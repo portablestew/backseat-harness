@@ -440,8 +440,10 @@ class TaskDetail:
     active_step_ids: list[str]
     #: Per-step artifact entries for the evidence cell (D3, D14, review R12):
     #: step ID -> ordered ``{"text": stored_string, "href_path": str | None}``.
-    #: ``href_path`` is the quoted workspace-relative path only when the stored
-    #: string resolves to an existing file inside the workspace; the template
+    #: ``href_path`` is the stored string quoted for a URL, set only when that
+    #: string is a workspace-relative path resolving to an existing file inside
+    #: the workspace. A rooted/absolute/UNC string is refused (C1, review F1),
+    #: so it stays plain text and no absolute href is produced. The template
     #: adds the ``/ws/{ws_id}/files/`` prefix because ``ws_id`` is its to know.
     step_artifacts: dict[str, list[dict]]
     #: Chat-viewer URL for the managed session itself (the live one), when the
@@ -499,9 +501,10 @@ def _step_artifacts(ws_path: Path, steps: dict) -> dict[str, list[dict]]:
     """Artifact entries for the task page's evidence cells (D3, D14, D12).
 
     Every stored string stays visible as ``text``; ``href_path`` is set only
-    when the string resolves to an existing file inside the workspace (C1's
-    containment, D14's render-time check), so a missing path, an outside path,
-    or a non-path string renders as plain text with no marker.
+    when the string is a workspace-relative path resolving to an existing file
+    inside the workspace (C1's containment, D14's render-time check), so a
+    missing path, an outside path, a rooted/absolute path, or a non-path string
+    renders as plain text with no marker.
     """
     result: dict[str, list[dict]] = {}
     for step_id, step in steps.items():

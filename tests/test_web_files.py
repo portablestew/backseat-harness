@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from backseat_harness import db
 from backseat_harness.web.main import create_app
+from backseat_harness.web.paths import resolve_inside
 
 PORT = 8080
 
@@ -312,3 +313,80 @@ def test_neither_file_nor_directory_is_404(workspace: Path):
 def test_missing_path_is_404(workspace: Path):
     ws_id = _register(workspace)
     assert _client().get(f"/ws/{ws_id}/files/no-such-file.txt").status_code == 404
+
+
+# --- rooted/UNC candidates refused before any filesystem call (review F1) -------
+
+_ROOTED_SHAPES = [
+    "//host/share/x",
+    "//127.0.0.1/C$/Windows/win.ini",
+    "/etc/passwd",
+]
+if os.name == "nt":
+    _ROOTED_SHAPES += [
+        r"\\nonexistent-host-zzz9\share\x",
+        r"\\10.255.255.1\share\x",
+        r"C:\Windows\win.ini",
+        r"\rooted\x",
+        "C:drive-relative.txt",
+        r"\\?\C:\verbatim\x",
+    ]
+
+
+def _looks_rooted(value: str) -> bool:
+    return value.startswith(("\\\\", "//", "\\", "/")) or (
+        len(value) > 1 and value[1] == ":" and value[:1].isalpha()
+    )
+
+
+def test_rooted_candidates_are_refused_without_any_resolve(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Review F1: a UNC-, drive- or root-qualified candidate must not reach
+    ``Path.resolve()`` at all.
+
+    On Windows resolving a UNC candidate is an SMB lookup that blocks the
+    thread for the network timeout and contacts a host named by the input.
+    The guard below makes the failure mode explicit and timing-independent:
+    if the lexical pre-check is removed, ``resolve`` is reached and this test
+    fails immediately instead of waiting for the network.
+    """
+    reached: list[str] = []
+    real_resolve = Path.resolve
+    # The workspace root is a trusted local path; resolving it is allowed. The
+    # candidate under test never is.
+    allowed = {str(workspace), str(workspace.resolve())}
+
+    def guarded(self, *args, **kwargs):
+        value = str(self)
+        if value not in allowed and _looks_rooted(value):
+            raise AssertionError(f"resolve() reached a rooted candidate: {self}")
+        reached.append(value)
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", guarded)
+    for rel in _ROOTED_SHAPES:
+        assert resolve_inside(workspace, rel) is None, rel
+    # No rooted candidate was resolved: the pre-check answered lexically.
+    assert [v for v in reached if v not in allowed] == []
+
+
+def test_unc_request_is_404_and_never_resolves(workspace: Path):
+    """The same rule through the route (review F1's reachable path: any GET)."""
+    ws_id = _register(workspace)
+    raw = r"\\10.255.255.1\share\x"
+    resp = _client().get(f"/ws/{ws_id}/files/{quote(raw, safe='')}")
+    assert resp.status_code == 404
+
+
+def test_rooted_candidate_with_an_existing_target_stays_outside(workspace: Path, tmp_path: Path):
+    """A rooted path that *does* name a real file is still refused, and the
+    refusal costs no resolution: containment is not "start from the root and
+    look" any more for these shapes."""
+    ws_id = _register(workspace)
+    outside = _escape_target(tmp_path) / "secret.txt"
+    outside.write_text("SECRET-OUTSIDE", encoding="utf-8")
+    for rel in (str(outside), str(outside).replace("\\", "/")):
+        resp = _client().get(f"/ws/{ws_id}/files/{quote(rel, safe='')}")
+        assert resp.status_code == 404
+        assert "SECRET-OUTSIDE" not in resp.text

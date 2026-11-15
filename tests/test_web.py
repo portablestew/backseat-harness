@@ -26,6 +26,7 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -5048,6 +5049,9 @@ def test_task_page_artifacts_render_in_the_evidence_cell(workspace: Path):
                             "report.md",
                             "docs/absent.md",
                             "https://example.com/report",
+                            # Rooted input is not a workspace-relative path, so
+                            # it cannot link (C1, review F1/F4): visible, plain.
+                            str(workspace / "report.md"),
                         ],
                     }
                 },
@@ -5073,6 +5077,10 @@ def test_task_page_artifacts_render_in_the_evidence_cell(workspace: Path):
     assert "<li>docs/absent.md</li>" in row
     # (c) non-path string: visible, plain, no href.
     assert "<li>https://example.com/report</li>" in row
+    # (d) absolute-but-inside path: refused as rooted (C1/DoD 4), so visible
+    # plain -- D12/D16 hold (shown, not linked), and no broken absolute href.
+    assert f"<li>{workspace / 'report.md'}</li>" in row
+    assert f'href="/ws/{ws_id}/files/{quote(str(workspace / "report.md"), safe="")}"' not in row
     # D3: no missing/invalid marker text anywhere in the row.
     lowered = row.lower()
     for word in ("missing", "invalid", "not found", "does not exist"):
