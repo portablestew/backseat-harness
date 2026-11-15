@@ -5364,3 +5364,30 @@ def test_workspace_page_links_to_the_file_route(workspace: Path):
         listing = client.get(href)
         assert listing.status_code == 200
         assert f'href="{href}top.txt"' in listing.text
+
+
+def test_workspace_page_has_a_raw_files_section_at_its_end(workspace: Path):
+    """7b (brief item 2): a 'Raw files' section at the bottom of the workspace
+    page links to the workspace file root; the header Files button stays, and
+    this section is the page's last one."""
+    ws_id = _register_workspace(workspace)
+    (workspace / "top.txt").write_text("top", encoding="utf-8")
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}")
+        assert page.status_code == 200, page.text
+        href = f"/ws/{ws_id}/files/"
+        # The section itself: heading plus the raw-link paragraph.
+        assert "<h4>Raw files</h4>" in page.text
+        assert f'<p class="raw-link"><a href="{href}">Raw files</a>' in page.text
+        # The header Files button is still there alongside it.
+        assert page.text.count(f'href="{href}"') == 2
+        # It is the page's last section: after the Other chats table.
+        assert (
+            page.text.rindex("<h4>Raw files</h4>")
+            > page.text.rindex("<h4>Other chats</h4>")
+        )
+        # The link lands on the directory listing.
+        listing = client.get(href)
+        assert listing.status_code == 200
+        assert f'href="{href}top.txt"' in listing.text

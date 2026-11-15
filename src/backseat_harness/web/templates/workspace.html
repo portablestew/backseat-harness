@@ -150,4 +150,12 @@
   </form>
   {% endif %}
 </details>
+
+<section>
+  <h4>Raw files</h4>
+  {# 7b (turn-20 brief): the workspace file root as the page's last section;
+     the header Files button above stays. Trailing slash: the bare path is a
+     307 to the directory listing (review R6). #}
+  <p class="raw-link"><a href="/ws/{{ ws_id }}/files/">Raw files</a> <small>every file and directory in the workspace</small></p>
+</section>
 {% endblock %}
