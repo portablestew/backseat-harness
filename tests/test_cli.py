@@ -1954,3 +1954,395 @@ def test_takeover_writes_no_run_journal(tmp_path, monkeypatch):
 
     assert main(["-C", str(tmp_path), "takeover", "a", "--no-resume"]) == 0
     assert not paths.run_request.exists()
+
+
+# --- status --json envelope (2-plan §3 QA items; OP-D1..D5) ----------------
+
+
+def _seed_lane(tmp_path, slug, status, *, iteration=3, generation=2, reason=""):
+    """A lane with a state.json, written directly so no `init` stdout needs flushing."""
+    from backseat_harness import storage
+    from backseat_harness.models import TaskState
+
+    paths = load_config(tmp_path).task_paths(slug)
+    paths.root.mkdir(parents=True)
+    paths.goal.write_text("Goal\n", encoding="utf-8")
+    storage.save_state(
+        paths,
+        TaskState(
+            slug=slug, status=status, iteration=iteration, generation=generation, reason=reason
+        ),
+    )
+    return paths
+
+
+def test_status_text_line_with_reason_is_unchanged(tmp_path, capsys):
+    """`status <slug>` keeps today's exact text line, reason suffix included (Q1)."""
+    _blocked_lane(tmp_path, slug="blocky", reason="D1: keep the shared budget, or split it?")
+
+    rc = main(["-C", str(tmp_path), "status", "blocky"])
+
+    out, err = capsys.readouterr()
+    assert rc == 0
+    assert out == "blocky: blocked | iter 45 | gen 1 | D1: keep the shared budget, or split it?\n"
+    assert err == ""
+
+
+def test_status_text_line_without_reason_is_unchanged(tmp_path, capsys):
+    """A continue lane keeps the reason-free text line; state seeded explicitly (Q2)."""
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3, generation=2)
+
+    rc = main(["-C", str(tmp_path), "status", "demo"])
+
+    out, err = capsys.readouterr()
+    assert rc == 0
+    assert out == "demo: continue | iter 3 | gen 2\n"
+    assert err == ""
+
+
+def test_status_text_unknown_slug_diagnostic_stays_on_stdout(tmp_path, capsys):
+    """Without --json the no-state diagnostic stays on stdout with exit 1 (Q3, OP-D3a)."""
+    rc = main(["-C", str(tmp_path), "status", "ghost"])
+
+    out, err = capsys.readouterr()
+    assert rc == 1
+    assert out == "No state for task 'ghost'\n"
+    assert err == ""
+
+
+def test_bare_status_prints_envelope_without_json_flag(tmp_path, capsys):
+    """`status` with no slug is envelope mode even without --json (Q4, OP-D1)."""
+    import json
+    from datetime import datetime
+
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "zeta", TaskStatus.BLOCKED, iteration=45, reason="which db?")
+    _seed_lane(tmp_path, "alpha", TaskStatus.CONTINUE, iteration=1)
+
+    rc = main(["-C", str(tmp_path), "status"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 0
+    assert err == ""
+    assert list(payload) == ["generated_at", "tasks"]
+    datetime.fromisoformat(payload["generated_at"])
+    assert payload["tasks"] == [
+        {"slug": "alpha", "state": "continue", "iteration": 1, "running": False},
+        {"slug": "zeta", "state": "blocked", "iteration": 45, "running": False},
+    ]
+    assert out == json.dumps(payload, indent=2) + "\n"
+
+
+def test_status_json_lists_lanes_with_state_sorted_by_slug(tmp_path, capsys):
+    """`status --json` with no slug: one object per state.json lane, sorted (Q5, DoD 1)."""
+    import json
+    from datetime import datetime
+
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "zeta", TaskStatus.BLOCKED, iteration=45)
+    _seed_lane(tmp_path, "alpha", TaskStatus.CONTINUE, iteration=1)
+
+    rc = main(["-C", str(tmp_path), "status", "--json"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 0
+    assert err == ""
+    assert list(payload) == ["generated_at", "tasks"]
+    datetime.fromisoformat(payload["generated_at"])
+    assert [list(task) for task in payload["tasks"]] == [
+        ["slug", "state", "iteration", "running"],
+        ["slug", "state", "iteration", "running"],
+    ]
+    assert payload["tasks"] == [
+        {"slug": "alpha", "state": "continue", "iteration": 1, "running": False},
+        {"slug": "zeta", "state": "blocked", "iteration": 45, "running": False},
+    ]
+    assert out == json.dumps(payload, indent=2) + "\n"
+
+
+def test_status_json_single_slug_envelope(tmp_path, capsys):
+    """`status <slug> --json` prints the envelope with just that task (Q6, DoD 3)."""
+    import json
+
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3, generation=2)
+
+    rc = main(["-C", str(tmp_path), "status", "demo", "--json"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 0
+    assert err == ""
+    assert payload["tasks"] == [
+        {"slug": "demo", "state": "continue", "iteration": 3, "running": False}
+    ]
+    assert out == json.dumps(payload, indent=2) + "\n"
+
+
+def test_status_json_empty_envelope(tmp_path, capsys):
+    """Empty listing is the full envelope with tasks: [] — empty dir and no dir (Q7, DoD 2)."""
+    import json
+
+    (tmp_path / ".backseat" / "tasks").mkdir(parents=True)
+
+    rc = main(["-C", str(tmp_path), "status", "--json"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 0
+    assert err == ""
+    assert list(payload) == ["generated_at", "tasks"]
+    assert payload["tasks"] == []
+    assert out == json.dumps(payload, indent=2) + "\n"
+
+    bare = tmp_path / "no-backseat"
+    bare.mkdir()
+
+    rc = main(["-C", str(bare), "status"])
+
+    out, err = capsys.readouterr()
+    assert rc == 0
+    assert err == ""
+    assert json.loads(out)["tasks"] == []
+
+
+def test_status_json_unknown_slug_envelope_stdout_diagnostic_stderr(tmp_path, capsys):
+    """Unknown slug under --json: empty envelope on stdout, diagnostic on stderr (Q8, OP-D3)."""
+    rc = main(["-C", str(tmp_path), "status", "ghost", "--json"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 1
+    assert list(payload) == ["generated_at", "tasks"]
+    assert payload["tasks"] == []
+    assert err == "No state for task 'ghost'\n"
+
+
+def test_format_json_payload_unchanged_with_binding(tmp_path, capsys):
+    """--format json without --json keeps today's payload plus the binding fields (Q9, OP-D2)."""
+    import json
+
+    from backseat_harness import storage
+    from backseat_harness.models import Binding, Generation, TaskStatus
+
+    paths = _seed_lane(tmp_path, "b", TaskStatus.CONTINUE, iteration=1)
+    storage.save_binding(
+        paths,
+        Binding(
+            root_uuid="uuid-x",
+            provider="fake",
+            generations=[Generation(n=1, native_id="sess-99", transcript_bytes=1234)],
+        ),
+    )
+
+    rc = main(["--format", "json", "-C", str(tmp_path), "status", "b"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 0
+    assert err == ""
+    assert payload == {
+        "v": 2,
+        "slug": "b",
+        "status": "continue",
+        "iteration": 1,
+        "generation": 2,
+        "updated_at": payload["updated_at"],
+        "reason": "",
+        "native_session_id": "sess-99",
+        "transcript_bytes": 1234,
+    }
+    assert "generated_at" not in payload
+    assert "tasks" not in payload
+
+
+def test_format_json_payload_unchanged_without_binding(tmp_path, capsys):
+    """--format json with no binding emits the bare state dict, no envelope keys (Q9b)."""
+    import json
+
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3)
+
+    rc = main(["--format", "json", "-C", str(tmp_path), "status", "demo"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 0
+    assert err == ""
+    assert list(payload) == [
+        "v",
+        "slug",
+        "status",
+        "iteration",
+        "generation",
+        "updated_at",
+        "reason",
+    ]
+    assert "generated_at" not in payload
+    assert "tasks" not in payload
+
+
+def test_format_json_unknown_slug_payload_unchanged(tmp_path, capsys):
+    """--format json on a state-less slug keeps the unknown payload and exit 1 (Q10)."""
+    import json
+
+    rc = main(["--format", "json", "-C", str(tmp_path), "status", "ghost"])
+
+    out, err = capsys.readouterr()
+    assert rc == 1
+    assert err == ""
+    assert json.loads(out) == {"slug": "ghost", "status": "unknown"}
+
+
+def test_json_flag_outranks_global_format_json(tmp_path, capsys):
+    """--json wins when the global --format json is also passed (OP-D2, 2-plan §1.1)."""
+    import json
+
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3)
+
+    rc = main(["--format", "json", "-C", str(tmp_path), "status", "demo", "--json"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 0
+    assert err == ""
+    assert list(payload) == ["generated_at", "tasks"]
+    assert payload["tasks"] == [
+        {"slug": "demo", "state": "continue", "iteration": 3, "running": False}
+    ]
+
+
+def test_running_true_with_live_claim_row(tmp_path, capsys):
+    """running is true only where the claim row names a live harness (Q11, OP-D5).
+
+    The row is a real registry claim for this process -- real pid, real process
+    start, real pid_live -- so no liveness seam is faked; the unclaimed lane in
+    the same listing proves per-task granularity.
+    """
+    import json
+    import os
+
+    from backseat_harness import db
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "live", TaskStatus.CONTINUE, iteration=1)
+    _seed_lane(tmp_path, "idle", TaskStatus.CONTINUE, iteration=2)
+    with db.open_db() as conn:
+        db.claim_task(conn, tmp_path, ".backseat/tasks/live", os.getpid())
+
+    rc = main(["-C", str(tmp_path), "status", "--json"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 0
+    assert err == ""
+    assert [(task["slug"], task["running"]) for task in payload["tasks"]] == [
+        ("idle", False),
+        ("live", True),
+    ]
+
+
+def test_running_false_without_a_claim_row(tmp_path, capsys):
+    """A lane with state but no claim row reads running: false (Q12, OP-D5)."""
+    import json
+
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3)
+
+    rc = main(["-C", str(tmp_path), "status", "demo", "--json"])
+
+    out, err = capsys.readouterr()
+    assert rc == 0
+    assert err == ""
+    assert json.loads(out)["tasks"] == [
+        {"slug": "demo", "state": "continue", "iteration": 3, "running": False}
+    ]
+
+
+def test_running_false_when_claim_row_harness_is_dead(tmp_path, capsys):
+    """A row whose recorded start no longer matches the pid reads dead (Q13, OP-D5).
+
+    The claim stores this process's pid against a start of 1000.0 (1970), so
+    db.pid_live's pid+start compare fails for real -- no liveness seam is faked.
+    """
+    import json
+    import os
+
+    from backseat_harness import db
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3)
+    with db.open_db() as conn:
+        db.claim_task(conn, tmp_path, ".backseat/tasks/demo", os.getpid(), 1000.0)
+
+    rc = main(["-C", str(tmp_path), "status", "demo", "--json"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 0
+    assert err == ""
+    assert payload["tasks"][0]["running"] is False
+
+
+def test_status_json_leaves_list_untouched(tmp_path, capsys):
+    """`list` keeps its slug and {"tasks": […]} shapes; status is the only change (Q14)."""
+    import json
+
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3)
+    _seed_lane(tmp_path, "zeta", TaskStatus.BLOCKED, iteration=1)
+
+    assert main(["-C", str(tmp_path), "list"]) == 0
+    assert capsys.readouterr().out == "demo\nzeta\n"
+
+    assert main(["--format", "json", "-C", str(tmp_path), "list"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"tasks": ["demo", "zeta"]}
+
+
+def test_status_json_listing_ignores_malformed_lane_config(tmp_path, capsys):
+    """Listing never parses a lane's config.toml; one bad file cannot break it (Q16, OP-D5)."""
+    import json
+
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "bad", TaskStatus.CONTINUE, iteration=1)
+    (tmp_path / ".backseat" / "tasks" / "bad" / "config.toml").write_text(
+        "not valid toml = = =\n", encoding="utf-8"
+    )
+
+    rc = main(["-C", str(tmp_path), "status", "--json"])
+
+    out, err = capsys.readouterr()
+    payload = json.loads(out)
+    assert rc == 0
+    assert [task["slug"] for task in payload["tasks"]] == ["bad"]
+
+
+def test_status_json_omits_never_run_lanes(tmp_path, capsys):
+    """A lane with goal.md but no state.json is not listed (Q17, OP-D4)."""
+    import json
+
+    from backseat_harness.models import TaskStatus
+
+    never_run = tmp_path / ".backseat" / "tasks" / "fresh"
+    never_run.mkdir(parents=True)
+    (never_run / "goal.md").write_text("Goal\n", encoding="utf-8")
+    _seed_lane(tmp_path, "run", TaskStatus.CONTINUE, iteration=1)
+
+    rc = main(["-C", str(tmp_path), "status"])
+
+    out, err = capsys.readouterr()
+    assert rc == 0
+    assert [task["slug"] for task in json.loads(out)["tasks"]] == ["run"]
