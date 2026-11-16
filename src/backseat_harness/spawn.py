@@ -37,6 +37,63 @@ def cli_argv(*args: str) -> list[str]:
     return [sys.executable, "-m", "backseat_harness.cli", *args]
 
 
+class DetachedRun(NamedTuple):
+    """A background run's pid and the lane log it appends to."""
+
+    pid: int
+    log_path: Path
+
+
+def run_detached(
+    workspace: Path | str,
+    slug: str,
+    brief: str | None = None,
+    *,
+    interrupt: bool = False,
+    hidden: bool = True,
+    log_path: Path | None = None,
+) -> DetachedRun:
+    """Launch ``backseat-harness run <slug> [brief]`` detached from this process.
+
+    The child reads no stdin and writes stdout/stderr to the lane's
+    ``daemon.log``, the same shape the web Run button uses. The caller returns
+    immediately; the registry and task page show the run. ``hidden`` adds
+    ``CREATE_NO_WINDOW`` on Windows so a restart started from an interactive
+    provider shell does not leave a console window behind.
+    """
+    ws_path = Path(workspace).expanduser().resolve()
+    cmd = cli_argv("-C", str(ws_path), "run", slug)
+    if interrupt:
+        cmd.append("--interrupt")
+    if brief:
+        cmd.append(brief)
+
+    target = log_path or ws_path / ".backseat" / "tasks" / slug / "daemon.log"
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    if sys.platform == "win32":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP
+        if hidden:
+            flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        detach: dict[str, object] = {"creationflags": flags}
+    else:
+        detach = {"start_new_session": True}
+
+    log = target.open("ab")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ws_path),
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            **detach,
+        )
+    finally:
+        log.close()
+    return DetachedRun(pid=proc.pid, log_path=target)
+
+
 #: One grace budget, started the moment the deadline fires, covering every
 #: teardown step that follows -- the tree kill, the final drain, and the pipe
 #: close. Short on purpose, and shared rather than per step: the deadline is

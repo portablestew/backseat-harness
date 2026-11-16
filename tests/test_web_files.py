@@ -73,6 +73,35 @@ def test_empty_path_serves_the_workspace_root(workspace: Path):
     assert f'href="/ws/{ws_id}/files/.backseat/"' in resp.text
 
 
+def test_directory_listing_links_to_its_parent(workspace: Path):
+    """Every listing offers a ``..`` back to its parent: an in-workspace parent
+    directory below the root, and the workspace page at the root."""
+    ws_id = _register(workspace)
+    lane = workspace / ".backseat" / "tasks" / "demo"
+    lane.mkdir(parents=True)
+
+    client = _client()
+    root = client.get(f"/ws/{ws_id}/files/")
+    assert root.status_code == 200
+    # At the root the parent is the workspace page, not the file route.
+    assert f'<a href="/ws/{ws_id}">..</a>/' in root.text
+
+    listing = client.get(f"/ws/{ws_id}/files/.backseat/tasks/demo/")
+    assert listing.status_code == 200
+    parent_href = f"/ws/{ws_id}/files/.backseat/tasks/"
+    assert f'<a href="{parent_href}">..</a>/' in listing.text
+    # The parent link lands on the parent listing.
+    parent = client.get(parent_href)
+    assert parent.status_code == 200
+    assert f'href="{parent_href}demo/"' in parent.text
+
+    # A one-level-down directory links all the way back to the root.
+    tasks = client.get(parent_href)
+    assert f'<a href="/ws/{ws_id}/files/.backseat/">..</a>/' in tasks.text
+    top = client.get(f"/ws/{ws_id}/files/.backseat/")
+    assert f'<a href="/ws/{ws_id}/files/">..</a>/' in top.text
+
+
 # --- content types (D5) and byte-for-byte serving (C4) --------------------------
 
 

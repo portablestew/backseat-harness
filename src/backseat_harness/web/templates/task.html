@@ -91,14 +91,14 @@
   .status-heading h4 {
     margin: 0;
   }
-  .ask-btn {
+  .ask-btn[type="submit"] {
     background: #6d28d9;
     border-color: #6d28d9;
     color: #ffffff;
     font-size: 0.85rem;
     padding: 0.3rem 0.85rem;
   }
-  .ask-btn:hover {
+  .ask-btn[type="submit"]:hover {
     background: #7c3aed;
     border-color: #7c3aed;
   }
@@ -297,8 +297,9 @@
         <td>
           {{ step.get("evidence", "") }}
           {# D3/D14: every stored artifact stays visible as its own string; only
-             one that resolves to a file inside the workspace becomes an href.
-             Non-resolving entries are plain text -- no marker, no omission.
+             one that resolves to a file inside the workspace (workspace-
+             relative, else task-relative) becomes an href. Non-resolving
+             entries are plain text -- no marker, no omission.
              5.5: the field itself is guarded — a daemon holding pre-change
              modules serves this (reloaded-from-disk) template a task object
              without ``step_artifacts``, and None or a non-mapping from any
@@ -342,6 +343,15 @@
   {% endif %}
 </section>
 
+<section>
+  <h4>Raw files</h4>
+  {# D7 (7b): this lane's own directory — checklist, ledger, docs and logs.
+     The link text is the workspace-relative path, so it names the directory
+     it opens. Trailing slash: the bare path is a 307 to the directory listing
+     (review R6). #}
+  <p class="raw-link"><a href="/ws/{{ ws_id }}/files/.backseat/tasks/{{ task.slug }}/">.backseat/tasks/{{ task.slug }}</a></p>
+</section>
+
 {% if task.managed_href or task.operator_href or task.manager_href %}
 {# Each transcript opens in the shared chat viewer; carry this task page as the
    back target so the viewer's back link returns here, not to the workspace. #}
@@ -358,12 +368,4 @@
   {% endfor %}
 </div>
 {% endif %}
-
-<section>
-  <h4>Raw files</h4>
-  {# D7 (7b): this lane's own directory — checklist, ledger, docs and logs —
-     in its own section at page end (turn-20 brief). Trailing slash: the bare
-     path is a 307 to the directory listing (review R6). #}
-  <p class="raw-link"><a href="/ws/{{ ws_id }}/files/.backseat/tasks/{{ task.slug }}/">Raw files</a> <small>checklist, ledger, docs, logs</small></p>
-</section>
 {% endblock %}

@@ -394,10 +394,12 @@ def test_homepage_task_links_inherit_row_hover_and_open_the_task(workspace):
     # 3a: only populated rows highlight.
     assert "tbody tr:not(.empty-row):hover" in body
     # Task links underline under their own pointer; the row's workspace link
-    # underlines on row hover except while a task link is hovered.
-    assert ".data-table a.task-link:hover" in body
+    # underlines on row hover except while a task link is hovered. Rows with no
+    # whole-row target (the task checklist) light only the hovered link.
+    assert ".data-table a:hover {" in body
     assert "a:not(.task-link)" in body
     assert ":not(:has(a.task-link:hover))" in body
+    assert "tr[data-href]:not(:has(a.task-link:hover)):hover" in body
     # The click handler bails on anchors, so the task link's href wins.
     assert "closest('a, button, form, input, textarea, select')" in body
 
@@ -1229,12 +1231,12 @@ _STYLE_CONTRACT = [
     (".data-table small,", [".prompt", "font-size: 0.8em"]),
     (".data-table a {", ["text-decoration: none"]),
     (
-        ".data-table tbody tr:not(.empty-row):not(:has(a.task-link:hover)):hover"
-        " a:not(.task-link) {",
+        ".data-table tbody tr[data-href]:not(:has(a.task-link:hover)):hover"
+        " a:not(.task-link),",
         ["text-decoration: underline", "color: var(--accent-hover)"],
     ),
     (
-        ".data-table a.task-link:hover {",
+        ".data-table a:hover {",
         ["text-decoration: underline", "color: var(--accent-hover)"],
     ),
 ]
@@ -1338,7 +1340,10 @@ def test_workspace_header_matches_chat_style_without_actions(workspace: Path):
 
     header = html[html.index('class="chat-header">') : html.index("</header>")]
     name = f"<strong>{workspace.name}</strong>"
-    path = f"<small>{workspace.resolve()}</small>"
+    path = (
+        f'<small><a class="chat-header-path" href="/ws/{ws_id}/files/" '
+        f'title="Browse workspace files">{workspace.resolve()}</a></small>'
+    )
     assert name in header
     assert path in header
     # Name is the top line; the workspace dir sits beneath it.
@@ -5131,6 +5136,64 @@ def test_task_page_artifacts_render_in_the_evidence_cell(workspace: Path):
         assert word not in lowered
 
 
+def test_task_page_artifacts_link_task_relative_paths(workspace: Path):
+    """A lane-relative artifact links into the lane, after workspace-relative
+    resolution is tried first (the TODO's "also accept task-relative paths",
+    e.g. the ``docs/8-verification-review.md`` an operator records)."""
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "relative-lane"
+    (lane / "docs").mkdir(parents=True)
+    (lane / "goal.md").write_text("relative artifacts\n", encoding="utf-8")
+    (lane / "docs" / "8-verification-review.md").write_text(
+        "# review\n", encoding="utf-8"
+    )
+    (workspace / "report.md").write_text("workspace copy\n", encoding="utf-8")
+    (lane / "report.md").write_text("lane copy\n", encoding="utf-8")
+    (lane / "checklist.json").write_text(
+        json.dumps(
+            {
+                "steps": {
+                    "1-relative": {
+                        "title": "Relative",
+                        "status": "done",
+                        "evidence": "reviewed",
+                        "artifacts": [
+                            "docs/8-verification-review.md",
+                            "report.md",
+                        ],
+                    }
+                },
+                "remarks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}/tasks/relative-lane")
+        assert page.status_code == 200, page.text
+        # The lane-relative href is a file the route really serves.
+        assert (
+            client.get(
+                f"/ws/{ws_id}/files/.backseat/tasks/relative-lane/docs/"
+                "8-verification-review.md"
+            ).status_code
+            == 200
+        )
+
+    row = _task_row_containing(page.text, "1-relative")
+    assert (
+        '<a href="/ws/'
+        f'{ws_id}/files/.backseat/tasks/relative-lane/docs/'
+        '8-verification-review.md">docs/8-verification-review.md</a>'
+    ) in row
+    # Workspace-relative wins when both roots resolve to a file.
+    assert f'<a href="/ws/{ws_id}/files/report.md">report.md</a>' in row
+    assert (
+        f'href="/ws/{ws_id}/files/.backseat/tasks/relative-lane/report.md"' not in row
+    )
+
+
 def test_artifact_markup_renders_as_its_literal_stored_string(workspace: Path):
     """DoD 4 [D12/D16], review F3: a stored artifact containing HTML/script
     text stays the literal stored string -- escaped and visible, never markup,
@@ -5317,13 +5380,24 @@ def test_unhandled_error_leaves_its_traceback_in_the_daemon_log(
 
 
 def test_task_page_raw_link_opens_the_lane_directory(workspace: Path):
-    """DoD 5 [D7]: an automatic link on the task page to the lane's own
-    directory (trailing slash), landing on the directory view whose entries
-    are checklist, ledger, docs and logs."""
+    """DoD 5 [D7]: a 'Raw files' section on the task page links to the lane's
+    own directory (trailing slash) under the workspace-relative path as its
+    label, and sits above the Transcripts footer."""
     ws_id = _register_workspace(workspace)
     lane = workspace / ".backseat" / "tasks" / "raw-lane"
     lane.mkdir(parents=True)
     (lane / "goal.md").write_text("raw view\n", encoding="utf-8")
+    (lane / "binding.json").write_text(
+        json.dumps(
+            {
+                "v": 1,
+                "root_uuid": "11111111-2222-3333-4444-555555555555",
+                "provider": "claude",
+                "generations": [{"n": 1, "native_id": "sess-raw"}],
+            }
+        ),
+        encoding="utf-8",
+    )
     (lane / "checklist.json").write_text(
         '{"steps": {}, "remarks": []}', encoding="utf-8"
     )
@@ -5335,15 +5409,16 @@ def test_task_page_raw_link_opens_the_lane_directory(workspace: Path):
         page = client.get(f"/ws/{ws_id}/tasks/raw-lane")
         assert page.status_code == 200, page.text
         href = f"/ws/{ws_id}/files/.backseat/tasks/raw-lane/"
-        assert f'href="{href}"' in page.text
-        # 7b (brief item 1): the raw link lives in its own 'Raw files' section
-        # at page end -- exactly one raw-link paragraph, under its own
-        # heading, past the checklist table (nothing raw-link-like left in the
-        # Checklist section).
+        # The link itself is the workspace-relative path, not a generic label.
+        assert (
+            f'<p class="raw-link"><a href="{href}">'
+            ".backseat/tasks/raw-lane</a></p>" in page.text
+        )
         assert page.text.count('class="raw-link"') == 1
-        raw_i = page.text.index('class="raw-link"')
-        assert page.text.index("<h4>Raw files</h4>") < raw_i
+        # The section precedes the Transcripts footer, which closes the page.
+        raw_i = page.text.index("<h4>Raw files</h4>")
         assert raw_i > page.text.rindex("</table>")
+        assert raw_i < page.text.index('class="transcript-links"')
 
         listing = client.get(href)
         assert listing.status_code == 200
@@ -5374,10 +5449,10 @@ def test_workspace_page_links_to_the_file_route(workspace: Path):
         assert f'href="{href}top.txt"' in listing.text
 
 
-def test_workspace_page_has_a_raw_files_section_at_its_end(workspace: Path):
-    """7b (brief item 2): a 'Raw files' section at the bottom of the workspace
-    page links to the workspace file root; the header Files button stays, and
-    this section is the page's last one."""
+def test_workspace_page_header_path_links_to_the_file_root(workspace: Path):
+    """The workspace path in the header is itself the link to the workspace
+    file root, so the separate 'Raw files' section is gone while the header
+    Files button stays."""
     ws_id = _register_workspace(workspace)
     (workspace / "top.txt").write_text("top", encoding="utf-8")
 
@@ -5385,16 +5460,16 @@ def test_workspace_page_has_a_raw_files_section_at_its_end(workspace: Path):
         page = client.get(f"/ws/{ws_id}")
         assert page.status_code == 200, page.text
         href = f"/ws/{ws_id}/files/"
-        # The section itself: heading plus the raw-link paragraph.
-        assert "<h4>Raw files</h4>" in page.text
-        assert f'<p class="raw-link"><a href="{href}">Raw files</a>' in page.text
-        # The header Files button is still there alongside it.
-        assert page.text.count(f'href="{href}"') == 2
-        # It is the page's last section: after the Other chats table.
+        # The header path is the file-root link.
         assert (
-            page.text.rindex("<h4>Raw files</h4>")
-            > page.text.rindex("<h4>Other chats</h4>")
-        )
+            f'<small><a class="chat-header-path" href="{href}" '
+            f'title="Browse workspace files">{workspace.resolve()}</a></small>'
+        ) in page.text
+        # No standalone Raw files section remains anywhere on the page.
+        assert "<h4>Raw files</h4>" not in page.text
+        assert 'class="raw-link"' not in page.text
+        # The header Files button is still there alongside the path link.
+        assert page.text.count(f'href="{href}"') == 2
         # The link lands on the directory listing.
         listing = client.get(href)
         assert listing.status_code == 200

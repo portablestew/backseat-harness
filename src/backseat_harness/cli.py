@@ -129,6 +129,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="if this lane is already running, stop it (its harness and providers "
         "only) and run with the brief instead of only recording a remark",
     )
+    steer.add_argument(
+        "--foreground",
+        action="store_true",
+        help="run a restart in this process instead of detaching it (default: "
+        "detach like the web Run button)",
+    )
     steer.set_defaults(func=_cmd_steer)
 
     takeover = sub.add_parser(
@@ -501,6 +507,31 @@ def _cmd_steer(args) -> int:
     # Not live (restart with the brief), or live with an explicit --interrupt
     # (stop the holder, then claim): both are exactly `run`'s job, so the brief
     # rides run's whole machinery -- sweep, claim, journal, loop.
+    if not args.foreground:
+        launched = spawn.run_detached(
+            config.workspace_root,
+            args.slug,
+            brief,
+            interrupt=bool(args.interrupt),
+            hidden=True,
+        )
+        payload = {
+            "slug": args.slug,
+            "recorded": False,
+            "restarted": True,
+            "detached": True,
+            "interrupt": bool(args.interrupt),
+            "pid": launched.pid,
+            "log": str(launched.log_path),
+        }
+        _emit(
+            args,
+            payload,
+            f"Started run for '{args.slug}' in the background "
+            f"(pid {launched.pid}; see {launched.log_path})",
+        )
+        return 0
+
     run_args = argparse.Namespace(**vars(args))
     run_args.goal = brief
     run_args.prompt = None

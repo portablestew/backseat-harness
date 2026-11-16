@@ -138,6 +138,20 @@ def _directory_response(
     except OSError:
         return _not_found()
     entries = []
+    # A ".." link back to the parent directory. At the workspace root the
+    # natural parent is the workspace page itself, not the file route.
+    if rel_posix == ".":
+        entries.append({"name": "..", "href": f"/ws/{ws_id}", "is_dir": True})
+    else:
+        parent_rel = directory.parent.relative_to(ws_path.resolve()).as_posix()
+        parent_prefix = "" if parent_rel == "." else parent_rel + "/"
+        entries.append(
+            {
+                "name": "..",
+                "href": f"/ws/{ws_id}/files/{quote(parent_prefix, safe='/')}",
+                "is_dir": True,
+            }
+        )
     for entry in names:
         try:
             is_dir = entry.is_dir()

@@ -23,13 +23,12 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
-from backseat_harness import db, manager, storage
+from backseat_harness import db, manager, spawn, storage
 from backseat_harness.config import (
     DEFAULT_MANAGER_PROVIDER,
     STAGING_PREFIX,
@@ -501,14 +500,37 @@ def _lane_uptime(ws_path: Path, slug: str, status: str) -> tuple[str, str]:
     return "N/A", "neutral"
 
 
-def _step_artifacts(ws_path: Path, steps: dict) -> dict[str, list[dict]]:
+def _artifact_href(ws_path: Path, task_dir: Path, text: str) -> str | None:
+    """The ``href_path`` for one stored artifact string, or None.
+
+    A workspace-relative resolution wins; otherwise the same string is tried
+    relative to the task lane, so the ``docs/2-plan.md`` an operator writes in
+    the lane links to ``.backseat/tasks/<slug>/docs/2-plan.md``. Both roots use
+    C1's containment, and the emitted href is always the workspace-relative
+    path the file route serves. Anything that resolves to no existing file -- a
+    missing path, an outside or rooted path, a non-path string -- stays plain
+    text with no marker.
+    """
+    base = ws_path.resolve()
+    for root in (base, task_dir):
+        candidate = resolve_inside(root, text)
+        if candidate is None or not candidate.is_file():
+            continue
+        try:
+            return quote(candidate.relative_to(base).as_posix(), safe="/")
+        except ValueError:
+            return None
+    return None
+
+
+def _step_artifacts(
+    ws_path: Path, task_dir: Path, steps: dict
+) -> dict[str, list[dict]]:
     """Artifact entries for the task page's evidence cells (D3, D14, D12).
 
     Every stored string stays visible as ``text``; ``href_path`` is set only
-    when the string is a workspace-relative path resolving to an existing file
-    inside the workspace (C1's containment, D14's render-time check), so a
-    missing path, an outside path, a rooted/absolute path, or a non-path string
-    renders as plain text with no marker.
+    when the string resolves to an existing file either workspace-relative or,
+    failing that, task-relative (see :func:`_artifact_href`).
     """
     result: dict[str, list[dict]] = {}
     for step_id, step in steps.items():
@@ -519,11 +541,12 @@ def _step_artifacts(ws_path: Path, steps: dict) -> dict[str, list[dict]]:
         for text in stored:
             if not isinstance(text, str):
                 continue
-            candidate = resolve_inside(ws_path, text)
-            href_path = None
-            if candidate is not None and candidate.is_file():
-                href_path = quote(text, safe="/")
-            entries.append({"text": text, "href_path": href_path})
+            entries.append(
+                {
+                    "text": text,
+                    "href_path": _artifact_href(ws_path, task_dir, text),
+                }
+            )
         if entries:
             result[step_id] = entries
     return result
@@ -605,7 +628,7 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
         uptime_tone=uptime_tone,
         user_brief=user_brief,
         active_step_ids=active_step_ids,
-        step_artifacts=_step_artifacts(ws_path, steps),
+        step_artifacts=_step_artifacts(ws_path, task_dir, steps),
         owner_remarks=owner_remarks,
         managed_href=_managed_transcript_href(task_dir),
         operator_href=_operator_transcript_href(ws_path, slug, task_dir),
@@ -629,39 +652,7 @@ def run_task_detached(
         brief: Optional brief text to pass to the run command
         interrupt: Stop a live lane and run with the brief (``run --interrupt``)
     """
-    import sys
-
-    ws_path = Path(workspace).expanduser().resolve()
-
-    # Same interpreter as the web server, via cli_argv
-    cmd = cli_argv("-C", str(ws_path), "run", slug)
-    if interrupt:
-        cmd.append("--interrupt")
-    if brief:
-        cmd.append(brief)
-
-    log_path = ws_path / ".backseat" / "tasks" / slug / "daemon.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Start detached - on Windows use CREATE_NEW_PROCESS_GROUP, on Unix use start_new_session
-    detach = (
-        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-        if sys.platform == "win32"
-        else {"start_new_session": True}
-    )
-    log = log_path.open("ab")
-    try:
-        subprocess.Popen(
-            cmd,
-            cwd=str(ws_path),
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            **detach,
-        )
-    finally:
-        # The child holds its own inherited copy; ours closes either way.
-        log.close()
+    spawn.run_detached(workspace, slug, brief, interrupt=interrupt)
 
 
 def generate_task_detached(workspace: Path | str, source_key: str, staging_name: str):

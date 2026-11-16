@@ -3,9 +3,10 @@
 {% block main_attrs %} data-auto-refresh="60"{% endblock %}
 {% block back %}<a class="chat-header-back" href="/">← Workspaces</a>{% endblock %}
 {% block heading %}{{ ws_name }}{% endblock %}
-{% block sub %}<small>{{ ws_path }}</small>{% endblock %}
-{# S2: browse the workspace's files through the file route. Trailing slash:
-   the bare path is a 307 to the directory listing (review R6). #}
+{# S2: the workspace path is itself the link to the file route, so the header
+   names the directory it opens. Trailing slash: the bare path is a 307 to the
+   directory listing (review R6). #}
+{% block sub %}<small><a class="chat-header-path" href="/ws/{{ ws_id }}/files/" title="Browse workspace files">{{ ws_path }}</a></small>{% endblock %}
 {% block action %}<div class="chat-header-actions"><a class="btn" role="button" href="/ws/{{ ws_id }}/files/" title="Browse workspace files">Files</a></div>{% endblock %}
 {% block body %}
 
@@ -183,12 +184,4 @@
   </form>
   {% endif %}
 </details>
-
-<section>
-  <h4>Raw files</h4>
-  {# 7b (turn-20 brief): the workspace file root as the page's last section;
-     the header Files button above stays. Trailing slash: the bare path is a
-     307 to the directory listing (review R6). #}
-  <p class="raw-link"><a href="/ws/{{ ws_id }}/files/">Raw files</a> <small>every file and directory in the workspace</small></p>
-</section>
 {% endblock %}

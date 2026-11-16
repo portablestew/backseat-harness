@@ -142,7 +142,7 @@ def test_seed_prompt_names_the_context_file_and_the_steering_command(workspace):
     assert "-m backseat_harness.cli" in seed.prompt
     assert "steer" in seed.prompt
     assert "--interrupt" in seed.prompt
-    assert seed.prompt.rstrip().endswith("restarted now.")
+    assert seed.prompt.rstrip().endswith("appends to daemon.log.")
 
 
 def test_ask_seed_prompt_states_read_only(workspace):
@@ -698,7 +698,7 @@ def test_task_page_has_exactly_one_ask_button_at_the_status_title(workspace):
     assert "<select" not in form.group(1) and "<input" not in form.group(1)
     # Right-aligned in a flex row, purple like the Generate Task button.
     assert "justify-content: space-between" in html
-    ask_rule = re.search(r"\.ask-btn \{(.*?)\}", html, re.S)
+    ask_rule = re.search(r'\.ask-btn\[type="submit"\] \{(.*?)\}', html, re.S)
     assert ask_rule and "#6d28d9" in ask_rule.group(1)
 
 

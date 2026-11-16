@@ -778,7 +778,9 @@ def test_steer_interrupt_stops_a_live_lane_and_runs_with_the_brief(
     live[os.getpid()] = 5000.0  # the re-run's own claim stamps this pid
     _seat(monkeypatch, live, events)
 
-    rc = main(["-C", str(tmp_path), "steer", "a", "Stop and redo", "--interrupt"])
+    rc = main(
+        ["-C", str(tmp_path), "steer", "a", "Stop and redo", "--interrupt", "--foreground"]
+    )
     assert rc == 0
     assert seen["owner_brief"] == "Stop and redo"
     # The harness goes first, then its recorded providers.
@@ -793,29 +795,76 @@ def test_steer_interrupt_stops_a_live_lane_and_runs_with_the_brief(
         assert db.get_task(conn, tmp_path, ".backseat/tasks/a") is None
 
 
-def test_steer_restarts_a_not_live_lane_with_the_brief(tmp_path, monkeypatch):
-    """No live claim row: the lane restarts with the brief, and nothing is
-    appended to owner-remarks.jsonl."""
-    from conftest import FakeProvider
-
+def test_steer_restarts_a_not_live_lane_detached_with_the_brief(
+    tmp_path, monkeypatch, capsys
+):
+    """No live claim row: the lane restarts with the brief like the web Run
+    button, the command returns at once, and nothing is appended to
+    owner-remarks.jsonl."""
     import backseat_harness.cli as cli
-    from backseat_harness import storage
-    from backseat_harness.models import TaskResult, TaskStatus
+    from backseat_harness import spawn, storage
 
-    monkeypatch.setattr(cli, "get_provider", lambda name: FakeProvider())
     seen = {}
 
-    def fake_run_task(**kwargs):
-        seen.update(kwargs)
-        return TaskResult(slug="a", status=TaskStatus.COMPLETE, iterations=1)
+    def fake_detached(workspace, slug, brief=None, **kwargs):
+        seen.update(
+            workspace=workspace, slug=slug, brief=brief, **kwargs
+        )
+        return spawn.DetachedRun(
+            pid=4242,
+            log_path=tmp_path / ".backseat" / "tasks" / "a" / "daemon.log",
+        )
 
-    monkeypatch.setattr(cli, "run_task", fake_run_task)
+    monkeypatch.setattr(cli.spawn, "run_detached", fake_detached)
     assert main(["-C", str(tmp_path), "init", "a", "Goal"]) == 0
+    capsys.readouterr()
 
-    rc = main(["-C", str(tmp_path), "steer", "a", "Try the other design"])
+    rc = main(
+        ["-C", str(tmp_path), "--format", "json", "steer", "a", "Try the other design"]
+    )
     assert rc == 0
-    assert seen["owner_brief"] == "Try the other design"
+    assert seen["brief"] == "Try the other design"
+    assert seen["interrupt"] is False
+    assert seen["hidden"] is True
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["restarted"] is True
+    assert payload["detached"] is True
+    assert payload["pid"] == 4242
     assert storage.read_owner_remarks(load_config(tmp_path).task_paths("a")) == []
+
+
+def test_steer_interrupt_detaches_by_default(tmp_path, monkeypatch, capsys):
+    """A live lane with --interrupt delegates the stop+run to the detached
+    child, so the Ask session gets control back instead of blocking."""
+    import backseat_harness.cli as cli
+    from backseat_harness import spawn
+
+    seen = {}
+
+    def fake_detached(workspace, slug, brief=None, **kwargs):
+        seen.update(workspace=workspace, slug=slug, brief=brief, **kwargs)
+        return spawn.DetachedRun(
+            pid=4343,
+            log_path=tmp_path / ".backseat" / "tasks" / "a" / "daemon.log",
+        )
+
+    monkeypatch.setattr(cli.spawn, "run_detached", fake_detached)
+    _claimed_lane(tmp_path)
+    _seat(monkeypatch, {101: 1000.0}, [])
+    capsys.readouterr()
+
+    rc = main(
+        ["-C", str(tmp_path), "--format", "json", "steer", "a", "Stop and redo", "--interrupt"]
+    )
+    assert rc == 0
+    assert seen["brief"] == "Stop and redo"
+    assert seen["interrupt"] is True
+    assert seen["hidden"] is True
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["restarted"] is True
+    assert payload["detached"] is True
+    assert payload["interrupt"] is True
+    assert payload["pid"] == 4343
 
 
 def test_steer_refuses_an_unknown_slug_and_an_empty_brief(tmp_path, capsys):

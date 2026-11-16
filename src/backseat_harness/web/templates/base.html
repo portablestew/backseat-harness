@@ -89,6 +89,16 @@
     .chat-header-prompt small {
       color: var(--muted);
     }
+    /* The workspace path under the heading is a link to the file route, so it
+       reads blue like the back link and underlines under the pointer. */
+    .chat-header-path {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .chat-header-path:hover {
+      color: var(--accent-hover);
+      text-decoration: underline;
+    }
     /* Push the Resume/Fork/Takeover control to the bottom of the header so
        it never overlaps the back link at the top of the prompt column. */
     .chat-header .chat-continue-form {
@@ -288,18 +298,17 @@
     .data-table td {
       vertical-align: middle;
     }
-    /* In-table links are quiet at rest and light up, underlined, only while
-       their row is hovered. Task links (the homepage Tasks cell) are the
-       exception: they light up only under the pointer itself, and while one
-       is hovered the row's other links stay quiet. */
+    /* In-table links are quiet at rest. A whole-row target (data-href) lights
+       up all its cell links while the row is hovered, so the row reads as one
+       target. Rows without whole-row navigation -- the task checklist -- light
+       only the link under the pointer. Task links (the homepage Tasks cell)
+       are the exception: they light up only under the pointer itself, and
+       while one is hovered the row's other links stay quiet. */
     .data-table a {
       text-decoration: none;
     }
-    .data-table tbody tr:not(.empty-row):not(:has(a.task-link:hover)):hover a:not(.task-link) {
-      text-decoration: underline;
-      color: var(--accent-hover);
-    }
-    .data-table a.task-link:hover {
+    .data-table tbody tr[data-href]:not(:has(a.task-link:hover)):hover a:not(.task-link),
+    .data-table a:hover {
       text-decoration: underline;
       color: var(--accent-hover);
     }

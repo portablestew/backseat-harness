@@ -198,7 +198,8 @@ def _steering_line(ws_path: Path, slug: str) -> str:
         "the words are recorded as an owner remark for the operator (task in "
         "progress) or become the brief of a restart (task not running); pass "
         "--interrupt only when the owner explicitly wants the running task "
-        "stopped and restarted now."
+        "stopped and restarted now. The command returns immediately: a "
+        "restart runs detached and appends to daemon.log."
     )
 
 
