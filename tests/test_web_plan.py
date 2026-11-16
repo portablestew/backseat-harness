@@ -222,7 +222,9 @@ def test_plan_route_launches_a_fresh_seeded_session_and_redirects(
         resp = client.post(f"/ws/{ws_id}/plan", follow_redirects=False)
 
     assert resp.status_code == 303
-    params = urlencode({"from": f"/ws/{ws_id}", "label": "Plan", "title": "Plan"})
+    params = urlencode(
+        {"from": f"/ws/{ws_id}", "label": workspace.name, "title": "Plan"}
+    )
     assert resp.headers["location"] == f"/shell/plan123session?{params}"
 
     [spawn_call] = spawned

@@ -175,5 +175,5 @@ def workspace_plan(ws_id: int):
     from backseat_harness.web.routes.shell import get_manager  # local: no import cycle
 
     session_id = get_manager().create_session(argv, ws_path)
-    params = urlencode({"from": f"/ws/{ws_id}", "label": "Plan", "title": "Plan"})
+    params = urlencode({"from": f"/ws/{ws_id}", "label": ws_path.name, "title": "Plan"})
     return RedirectResponse(url=f"/shell/{session_id}?{params}", status_code=303)
