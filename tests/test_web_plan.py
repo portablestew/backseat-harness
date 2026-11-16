@@ -304,3 +304,87 @@ def test_plan_seed_prompt_flattens_without_losing_the_gate(workspace):
     flat = " ".join(prompt.split()).replace('"', "")
     assert "Do not run the command unprompted," in flat
     assert f"generate-task --plan {_UUID} --detach" in flat
+
+
+def test_plan_launch_resolves_the_ask_profile_and_ignores_a_plan_table(
+    workspace, spawned, monkeypatch
+):
+    """[ask] wins on every launch dimension; a [plan] table is never read.
+
+    The coverage the independent review found missing (8-verification-review.md
+    Finding 5, 2-plan.md V8): [manager], [operator], and [ask] each set
+    distinct values, and the plan command must carry the [ask]-resolved ones
+    only -- the route consumes load_config(ws).ask_profile() (plan.py), not
+    [manager] or [operator]. [manager] has no extra_args field to set
+    (config.py: ManagerConfig), so its provider/model/agent are the precedence
+    proof on those dimensions. A contradictory [plan] table must leave the
+    launch unchanged: Config has no plan field, so the loader cannot read one.
+    """
+    ws_id = _register_workspace(workspace)
+    tables = (
+        "[manager]\n"
+        'provider = "kiro"\n'
+        'model = "manager-model"\n'
+        'agent = "manager-agent"\n'
+        "\n"
+        "[operator]\n"
+        'provider = "opencode"\n'
+        'model = "operator-model"\n'
+        'agent = "operator-agent"\n'
+        'extra_args = ["--operator-flag"]\n'
+        "\n"
+        "[ask]\n"
+        'provider = "claude"\n'
+        'model = "ask-model"\n'
+        'agent = "ask-agent"\n'
+        'extra_args = ["--ask-flag"]\n'
+    )
+    (workspace / ".backseat" / "config.toml").write_text(
+        tables
+        # The contradictory [plan] table: every value differs from [ask]'s.
+        + "\n[plan]\n"
+        'provider = "commandcode"\n'
+        'model = "plan-model"\n'
+        'agent = "plan-agent"\n'
+        'extra_args = ["--plan-flag"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("shutil.which", lambda exe: f"/usr/bin/{exe}")
+
+    # The identical workspace without the [plan] table, for the unchanged check.
+    bare = workspace / "bare"
+    (bare / ".backseat").mkdir(parents=True)
+    (bare / ".backseat" / "config.toml").write_text(tables, encoding="utf-8")
+    bare_id = _register_workspace(bare)
+
+    with _client() as client:
+        resp = client.post(f"/ws/{ws_id}/plan", follow_redirects=False)
+        resp_bare = client.post(f"/ws/{bare_id}/plan", follow_redirects=False)
+
+    assert resp.status_code == 303
+    assert resp_bare.status_code == 303
+    with_plan, without_plan = spawned
+    cmd = with_plan["cmd"]
+    # [ask] wins on every dimension, over [manager] and [operator] alike: the
+    # resolved provider, then the profile's agent, model, and extra_args.
+    assert cmd[0] == "/usr/bin/claude"
+    assert cmd[cmd.index("--agent") + 1] == "ask-agent"
+    assert cmd[cmd.index("--model") + 1] == "ask-model"
+    assert "--ask-flag" in cmd
+    # No other table's value rides -- not [manager]'s, [operator]'s, or the
+    # contradictory [plan] table's.
+    for absent in (
+        "manager-model",
+        "operator-model",
+        "plan-model",
+        "manager-agent",
+        "operator-agent",
+        "plan-agent",
+        "--operator-flag",
+        "--plan-flag",
+    ):
+        assert absent not in cmd
+    # And the [plan] table leaves the launch unchanged: the argv without it is
+    # identical (the seeds differ only in their freshly minted uuids and their
+    # own workspace paths, both inside the final prompt element).
+    assert without_plan["cmd"][:-1] == with_plan["cmd"][:-1]
