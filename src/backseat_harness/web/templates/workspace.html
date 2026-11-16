@@ -43,8 +43,41 @@
   </table>
 </section>
 
+<style>
+  /* The ✨ Plan launch (the plan-button task): a second form in the Add task
+     panel, pinned to the panel's top-right so it sits beside the `+`/`-`
+     collapse control on the same row. It lives inside the <details>, so it
+     exists only while the panel is open and is gone when it collapses.
+     Purple like the Generate Task and Ask buttons: Plan also starts an AI
+     session (a planning one). */
+  #add-task[open] {
+    position: relative;
+  }
+  #add-task form.plan-launch {
+    position: absolute;
+    top: 0.7rem;
+    right: 0.9rem;
+    width: auto;
+    margin: 0;
+  }
+  #add-task .plan-btn[type="submit"] {
+    background: #6d28d9;
+    border-color: #6d28d9;
+    color: #ffffff;
+    font-size: 0.85rem;
+    padding: 0.3rem 0.85rem;
+  }
+  #add-task .plan-btn[type="submit"]:hover {
+    background: #7c3aed;
+    border-color: #7c3aed;
+  }
+</style>
+
 <details id="add-task" class="expander add-task">
   <summary class="expander-plus" title="Add task" aria-label="Add task"></summary>
+  <form method="post" action="/ws/{{ ws_id }}/plan" class="plan-launch">
+    <button type="submit" class="btn plan-btn">✨ Plan</button>
+  </form>
   <form method="post" action="/ws/{{ ws_id }}/tasks">
     <label for="task-name">Task name</label>
     <input id="task-name" name="name" type="text" placeholder="My task" required>

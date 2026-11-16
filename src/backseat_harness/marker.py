@@ -13,6 +13,12 @@ search (see ``redact`` for why that matters).
 Ask sessions -- the advisory session on one task's current state -- carry the
 same kind of tag: ``<meta>ASK SESSION <slug></meta>``, UUID-free by the same
 contract, recognizable as an Ask and never as a managed generation.
+
+Plan sessions -- the pre-generation planning conversation -- carry their own
+tag: ``<meta>PLAN SESSION <uuid></meta>``, whose UUID is the id the
+``generate-task --plan <uuid>`` resolver looks up. The tag matches no other
+family and no other family matches it: a plan session classifies as plain
+"other", so the listings keep it visible as the ordinary chat it is.
 """
 
 from __future__ import annotations
@@ -20,7 +26,10 @@ from __future__ import annotations
 import re
 import uuid
 
-_MARKER_RE = re.compile(r"<meta>START SESSION\s+([0-9a-fA-F-]{36})\s+#(\d+)</meta>")
+# The managed marker's UUID token: exactly 36 hex/hyphen characters. Shared
+# with the plan tag below, so both families accept the same real-UUID shape.
+_MARKER_UUID = r"[0-9a-fA-F-]{36}"
+_MARKER_RE = re.compile(rf"<meta>START SESSION\s+({_MARKER_UUID})\s+#(\d+)</meta>")
 
 # Operator session tag: the constant prefix is the identity signal; the slug and
 # phase that may follow are human context only. Never contains a root UUID.
@@ -88,6 +97,42 @@ def format_ask_marker(slug: str) -> str:
     never match the task's root-UUID marker search.
     """
     return f"<meta>ASK SESSION {slug}</meta>"
+
+
+# Plan session tag: one UUID token only -- the id minted for a pre-generation
+# planning conversation, which ``generate-task --plan <uuid>`` resolves back to
+# the session's provider key. Same token rule as the managed marker's UUID
+# (``_MARKER_UUID``), so a description of the tag -- the ``...`` elision the
+# docs use, or a ``<uuid>`` placeholder -- never parses. It is not a root-UUID
+# marker (no ``#n`` generation) and neither an operator nor an ask tag: a plan
+# session classifies as plain "other" (chat_search.classify_session), so the
+# listings never filter it out.
+PLAN_SESSION_RE = re.compile(rf"<meta>PLAN SESSION[ \t]+{_MARKER_UUID}[ \t]*</meta>")
+
+_PLAN_UUID_RE = re.compile(rf"<meta>PLAN SESSION[ \t]+({_MARKER_UUID})")
+
+
+def parse_plan_marker(text: str) -> str | None:
+    """Extract the plan-session UUID from a plan session marker, or None.
+
+    Only a real UUID token parses, per ``PLAN_SESSION_RE``: an elided or
+    placeholder form such as ``<meta>PLAN SESSION ...</meta>`` is a description
+    of the marker, not a marker.
+    """
+    m = _PLAN_UUID_RE.search(text)
+    return m.group(1) if m else None
+
+
+def format_plan_marker(plan_uuid: str) -> str:
+    """Return the plan session tag: ``<meta>PLAN SESSION <uuid></meta>``.
+
+    The UUID is the plan session's own identity -- the handle
+    ``generate-task --plan`` resolves to the session's provider key. The tag
+    name differs from every other family's, so a plan session never matches
+    the task's root-UUID marker search (it carries no ``#n`` generation) and
+    is never taken for an operator or ask session.
+    """
+    return f"<meta>PLAN SESSION {plan_uuid}</meta>"
 
 
 def format_marker(root_uuid: str, generation: int) -> str:

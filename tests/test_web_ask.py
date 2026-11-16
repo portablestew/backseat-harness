@@ -145,6 +145,17 @@ def test_seed_prompt_names_the_context_file_and_the_steering_command(workspace):
     assert seed.prompt.rstrip().endswith("restarted now.")
 
 
+def test_ask_seed_prompt_states_read_only(workspace):
+    # Goal feature item 4: the Ask seed states read-only explicitly (it is
+    # the stated premise for the shared auto/yolo grant on both launches).
+    _lane(workspace)
+
+    seed = ask_routes.seed_ask_session(workspace, "demo")
+
+    assert "You are read-only and advisory" in seed.prompt
+    assert "you do not edit task files" in seed.prompt
+
+
 def test_change_line_emitted_only_when_the_stored_iteration_differs(workspace):
     paths = _lane(workspace)
     storage.save_state(paths, TaskState(slug="demo", iteration=3))
@@ -178,16 +189,16 @@ def test_argv_per_provider_carries_resume_flag_and_prompt():
         assert argv[-1] == "seed prompt"
     print("\n".join(printed))
     assert ask_routes.build_ask_command("claude", "seed prompt", "sess-1") == [
-        "claude", "--resume", "sess-1", "seed prompt",
+        "claude", "--resume", "sess-1", "--permission-mode", "auto", "seed prompt",
     ]
     assert ask_routes.build_ask_command("kiro", "seed prompt", "sess-1") == [
-        "kiro-cli", "chat", "--resume-id", "sess-1", "seed prompt",
+        "kiro-cli", "chat", "--resume-id", "sess-1", "--trust-all-tools", "seed prompt",
     ]
     assert ask_routes.build_ask_command("opencode", "seed prompt", "sess-1") == [
-        "opencode", "--session", "sess-1", "--prompt", "seed prompt",
+        "opencode", "--session", "sess-1", "--auto", "--prompt", "seed prompt",
     ]
     assert ask_routes.build_ask_command("commandcode", "seed prompt", "sess-1") == [
-        "cmdc", "--session", "sess-1", "seed prompt",
+        "cmdc", "--session", "sess-1", "--yolo", "seed prompt",
     ]
 
 
@@ -204,26 +215,35 @@ def test_argv_flattens_the_seed_prompt_for_the_cmd_shim_providers():
         'Then steer with: myexe steer demo "<the owner\'s brief>".'
     )
     assert ask_routes.build_ask_command("opencode", multiline, "sess-1") == [
-        "opencode", "--session", "sess-1", "--prompt",
+        "opencode", "--session", "sess-1", "--auto", "--prompt",
         "<meta>ASK SESSION demo</meta> Read the context file first. "
         "Then steer with: myexe steer demo <the owner's brief>.",
     ]
     assert ask_routes.build_ask_command("commandcode", multiline, "sess-1") == [
-        "cmdc", "--session", "sess-1",
+        "cmdc", "--session", "sess-1", "--yolo",
         "<meta>ASK SESSION demo</meta> Read the context file first. "
         "Then steer with: myexe steer demo <the owner's brief>.",
     ]
     assert ask_routes.build_ask_command("claude", multiline, "sess-1") == [
-        "claude", "--resume", "sess-1", multiline,
+        "claude", "--resume", "sess-1", "--permission-mode", "auto", multiline,
     ]
 
 
 def test_argv_without_a_resume_id_is_a_fresh_seeded_session():
-    # A never-started Ask degrades to a fresh seeded session: no resume flag.
-    assert ask_routes.build_ask_command("claude", "p", None) == ["claude", "p"]
-    assert ask_routes.build_ask_command("kiro", "p", None) == ["kiro-cli", "chat", "p"]
-    assert ask_routes.build_ask_command("opencode", "p", None) == ["opencode", "--prompt", "p"]
-    assert ask_routes.build_ask_command("commandcode", "p", None) == ["cmdc", "p"]
+    # A never-started Ask degrades to a fresh seeded session: no resume flag,
+    # and the auto-approve grant still rides (both modes are read-only).
+    assert ask_routes.build_ask_command("claude", "p", None) == [
+        "claude", "--permission-mode", "auto", "p",
+    ]
+    assert ask_routes.build_ask_command("kiro", "p", None) == [
+        "kiro-cli", "chat", "--trust-all-tools", "p",
+    ]
+    assert ask_routes.build_ask_command("opencode", "p", None) == [
+        "opencode", "--auto", "--prompt", "p",
+    ]
+    assert ask_routes.build_ask_command("commandcode", "p", None) == [
+        "cmdc", "--yolo", "p",
+    ]
 
 
 def test_resume_only_providers_ship_empty_after_single_line_delivery():
@@ -240,11 +260,11 @@ def test_resume_only_fallback_drops_the_prompt_for_a_flagged_provider(monkeypatc
     monkeypatch.setattr(ask_routes, "RESUME_ONLY_PROVIDERS", frozenset({"kiro"}))
 
     assert ask_routes.build_ask_command("kiro", "seed prompt", "sess-1") == [
-        "kiro-cli", "chat", "--resume-id", "sess-1",
+        "kiro-cli", "chat", "--resume-id", "sess-1", "--trust-all-tools",
     ]
     # Unflagged providers keep the prompt in argv.
     assert ask_routes.build_ask_command("claude", "seed prompt", "sess-1") == [
-        "claude", "--resume", "sess-1", "seed prompt",
+        "claude", "--resume", "sess-1", "--permission-mode", "auto", "seed prompt",
     ]
 
 
@@ -257,54 +277,78 @@ def test_argv_carries_ask_extra_args_before_the_prompt():
     # ``[ask].extra_args`` is the profile's own channel: flags ride before the
     # positional prompt, like every adapter's build_command.
     assert ask_routes.build_ask_command("claude", "p", "sess-1", ("--x", "--y")) == [
-        "claude", "--resume", "sess-1", "--x", "--y", "p",
+        "claude", "--resume", "sess-1", "--permission-mode", "auto",
+        "--x", "--y", "p",
     ]
+
+
+def test_argv_carries_the_auto_approve_grant_for_every_provider():
+    # Goal feature item 4: both the Ask and the Plan launches carry the
+    # provider's interactive auto/yolo grant, from one shared --help-verified
+    # mapping the Plan route imports rather than redefines.
+    assert ask_routes._ASK_AUTO_APPROVE == {
+        "claude": ("--permission-mode", "auto"),
+        "kiro": ("--trust-all-tools",),
+        "opencode": ("--auto",),
+        "commandcode": ("--yolo",),
+    }
+    for provider, tokens in ask_routes._ASK_AUTO_APPROVE.items():
+        argv = ask_routes.build_ask_command(provider, "p", "sess-1")
+        start = argv.index(tokens[0])
+        assert argv[start : start + len(tokens)] == list(tokens), provider
 
 
 def test_argv_carries_the_ask_model_and_agent_per_provider():
     # ``[ask].model``/``[ask].agent`` ride the launch, composed the way the
     # one-shot invoker composes them: agent_args(provider, agent), then
-    # --model, both before extra_args and the prompt (cli.py's invoke).
+    # --model, both before extra_args and the prompt (cli.py's invoke). The
+    # auto-approve grant rides before all of them.
     assert ask_routes.build_ask_command(
         "claude", "p", "sess-1", model="m-1", agent="ag-1"
-    ) == ["claude", "--resume", "sess-1", "--agent", "ag-1", "--model", "m-1", "p"]
+    ) == [
+        "claude", "--resume", "sess-1", "--permission-mode", "auto",
+        "--agent", "ag-1", "--model", "m-1", "p",
+    ]
     assert ask_routes.build_ask_command(
         "kiro", "p", "sess-1", model="m-1", agent="ag-1"
     ) == [
-        "kiro-cli", "chat", "--resume-id", "sess-1", "--agent", "ag-1",
-        "--model", "m-1", "p",
+        "kiro-cli", "chat", "--resume-id", "sess-1", "--trust-all-tools",
+        "--agent", "ag-1", "--model", "m-1", "p",
     ]
     # opencode's TUI rejects --model/--agent outright (recorded verbatim in
     # docs/4-validation.md V10): both are omitted so the session stays alive,
     # and the shape is exactly the banked V9 opencode argv that landed
-    # same-session-appended (4a-evidence/v9-opencode-summary.json).
+    # same-session-appended (4a-evidence/v9-opencode-summary.json) plus the
+    # grant.
     assert ask_routes.build_ask_command(
         "opencode", "p", "sess-1", model="m-1", agent="ag-1"
-    ) == ["opencode", "--session", "sess-1", "--prompt", "p"]
+    ) == ["opencode", "--session", "sess-1", "--auto", "--prompt", "p"]
     # commandcode has no agent flag (its agents are subagents): the one-shot
     # recipe yields no agent argv for it -- the model flag still rides.
     assert ask_routes.build_ask_command(
         "commandcode", "p", "sess-1", model="m-1", agent="ag-1"
-    ) == ["cmdc", "--session", "sess-1", "--model", "m-1", "p"]
+    ) == ["cmdc", "--session", "sess-1", "--yolo", "--model", "m-1", "p"]
 
 
 def test_argv_applies_the_ask_model_and_agent_independently():
     assert ask_routes.build_ask_command("claude", "p", "sess-1", model="m-1") == [
-        "claude", "--resume", "sess-1", "--model", "m-1", "p",
+        "claude", "--resume", "sess-1", "--permission-mode", "auto",
+        "--model", "m-1", "p",
     ]
     assert ask_routes.build_ask_command("claude", "p", "sess-1", agent="ag-1") == [
-        "claude", "--resume", "sess-1", "--agent", "ag-1", "p",
+        "claude", "--resume", "sess-1", "--permission-mode", "auto",
+        "--agent", "ag-1", "p",
     ]
     # A provider with no agent flag drops only the agent, never the session.
     assert ask_routes.build_ask_command(
         "commandcode", "p", "sess-1", agent="ag-1"
-    ) == ["cmdc", "--session", "sess-1", "p"]
+    ) == ["cmdc", "--session", "sess-1", "--yolo", "p"]
     # opencode drops both: neither flag can ride its TUI launch (V10).
     assert ask_routes.build_ask_command("opencode", "p", "sess-1", model="m-1") == [
-        "opencode", "--session", "sess-1", "--prompt", "p",
+        "opencode", "--session", "sess-1", "--auto", "--prompt", "p",
     ]
     assert ask_routes.build_ask_command("opencode", "p", "sess-1", agent="ag-1") == [
-        "opencode", "--session", "sess-1", "--prompt", "p",
+        "opencode", "--session", "sess-1", "--auto", "--prompt", "p",
     ]
 
 
@@ -316,7 +360,7 @@ def test_unsupported_model_agent_warns_once_and_drops_both(monkeypatch, capsys):
     argv = ask_routes.build_ask_command(
         "opencode", "p", "sess-1", model="m-1", agent="ag-1"
     )
-    assert argv == ["opencode", "--session", "sess-1", "--prompt", "p"]
+    assert argv == ["opencode", "--session", "sess-1", "--auto", "--prompt", "p"]
     err = capsys.readouterr().err
     assert 'ignoring model "m-1" and agent "ag-1"' in err
     assert "opencode" in err and "docs/4-validation.md V10" in err
@@ -701,12 +745,14 @@ def test_ask_route_resumes_the_previous_ask_session_in_the_task_workspace(
     # The previous Ask's own id: not the other provider's, not the other lane's,
     # not a same-named lane in another workspace.
     assert cmd[1:3] == ["--session", "ses_prev"]
+    # The auto-approve grant rides between the resume flag and the prompt.
+    assert cmd[3] == "--auto"
     # opencode's shim flattens the seed prompt to one line (recorded V5/V9),
     # but both flags always ride the launch: the prompt is still seeded.
-    assert cmd[3] == "--prompt"
-    assert cmd[4].startswith("<meta>ASK SESSION demo</meta> ")
-    assert "\n" not in cmd[4]
-    assert "steer" in cmd[4]
+    assert cmd[4] == "--prompt"
+    assert cmd[5].startswith("<meta>ASK SESSION demo</meta> ")
+    assert "\n" not in cmd[5]
+    assert "steer" in cmd[5]
     assert Path(spawn_call["cwd"]).resolve() == workspace.resolve()
     # The seeded files landed on disk before the launch.
     assert ask_routes.ask_context_path(workspace, "demo").exists()
@@ -744,9 +790,11 @@ def test_ask_route_carries_the_seed_prompt_for_a_prompt_delivering_provider(
     [spawn_call] = spawned
     cmd = spawn_call["cmd"]
     assert cmd[:3] == ["/usr/bin/claude", "--resume", "ses_prev"]
-    assert len(cmd) == 4
-    assert cmd[3].startswith("<meta>ASK SESSION demo</meta>\n\n")
-    assert "steer" in cmd[3]
+    # The auto-approve grant rides between the resume flag and the prompt.
+    assert cmd[3:5] == ["--permission-mode", "auto"]
+    assert len(cmd) == 6
+    assert cmd[5].startswith("<meta>ASK SESSION demo</meta>\n\n")
+    assert "steer" in cmd[5]
 
 
 def test_ask_route_applies_the_ask_profile_model_and_agent_to_the_launch(
@@ -775,11 +823,15 @@ def test_ask_route_applies_the_ask_profile_model_and_agent_to_the_launch(
     assert resp.status_code == 303
     [spawn_call] = spawned
     cmd = spawn_call["cmd"]
-    # Fresh launch (no previous Ask): base, agent pair, --model, then prompt.
-    assert cmd[:5] == ["/usr/bin/claude", "--agent", "ag-9", "--model", "m-9"]
-    assert len(cmd) == 6
-    assert cmd[5].startswith("<meta>ASK SESSION demo</meta>\n\n")
-    assert "steer" in cmd[5]
+    # Fresh launch (no previous Ask): base, the grant, the agent pair, --model,
+    # then the prompt.
+    assert cmd[:7] == [
+        "/usr/bin/claude", "--permission-mode", "auto",
+        "--agent", "ag-9", "--model", "m-9",
+    ]
+    assert len(cmd) == 8
+    assert cmd[7].startswith("<meta>ASK SESSION demo</meta>\n\n")
+    assert "steer" in cmd[7]
 
 
 def test_ask_route_without_a_previous_ask_starts_fresh_and_seeded(
@@ -801,11 +853,13 @@ def test_ask_route_without_a_previous_ask_starts_fresh_and_seeded(
     [spawn_call] = spawned
     cmd = spawn_call["cmd"]
     # A never-started Ask degrades to a fresh seeded session: no resume flag,
-    # but the (flattened, for the shim) seeded prompt still rides the launch.
+    # but the grant rides (both modes are read-only) and the (flattened, for
+    # the shim) seeded prompt still reaches the launch.
     assert "--session" not in cmd
-    assert cmd[1] == "--prompt"
-    assert cmd[2].startswith("<meta>ASK SESSION demo</meta> ")
-    assert "\n" not in cmd[2]
+    assert cmd[1] == "--auto"
+    assert cmd[2] == "--prompt"
+    assert cmd[3].startswith("<meta>ASK SESSION demo</meta> ")
+    assert "\n" not in cmd[3]
 
 
 def test_resume_lookup_failure_degrades_to_a_fresh_seeded_session(

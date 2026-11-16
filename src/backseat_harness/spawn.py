@@ -114,13 +114,59 @@ def resolve_argv(cmd: list[str]) -> list[str]:
     """Resolve the executable in ``cmd`` against PATH (honoring PATHEXT).
 
     Needed on Windows: CLIs installed through npm are ``.cmd`` shims, and
-    ``subprocess`` without a shell only finds ``.exe`` files. Prompts never go in
-    argv (see providers.base), so running a shim this way stays quoting-safe.
+    ``subprocess`` without a shell only finds ``.exe`` files. One-shot prompts
+    still ride stdin, never argv (see providers.base); the interactive Ask and
+    Plan seed prompts are the deliberate argv exception, flattened to one line
+    for the ``.cmd``-shim providers whose ``cmd.exe`` re-expansion truncates a
+    quoted argument at its first newline (see web/routes/ask.py).
     """
     found = shutil.which(cmd[0])
     if found is None:
         raise ProviderError(f"{cmd[0]!r} not found on PATH; is the CLI installed?")
     return [found, *cmd[1:]]
+
+
+def generate_task_detached_cli(
+    workspace: Path | str,
+    source_key: str,
+    staging_name: str,
+    log_path: Path | str,
+) -> int:
+    """Spawn ``generate-task <source_key> --staging <staging_name>`` detached.
+
+    The CLI ``--detach`` parent's launcher (goal.md DoD 5): the child
+    outlives this process and the plan session that started it. Stdin is
+    closed and the child's stdout and stderr are appended to ``log_path``
+    (the staging dir's ``generate.log``), so a refusal or a crash stays
+    readable afterwards -- unlike the web launcher's DEVNULL stdio
+    (``task_service.generate_task_detached``, unchanged). On Windows both
+    ``CREATE_NEW_PROCESS_GROUP`` and ``CREATE_NO_WINDOW`` ride the spawn: a
+    generation started from an interactive provider shell must not leave a
+    console window behind. Returns the child's pid.
+    """
+    ws_path = Path(workspace).expanduser().resolve()
+    cmd = cli_argv("-C", str(ws_path), "generate-task", source_key, "--staging", staging_name)
+
+    if sys.platform == "win32":
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP
+        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        detach: dict[str, object] = {"creationflags": flags}
+    else:
+        detach = {"start_new_session": True}
+
+    log = Path(log_path).open("ab")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ws_path),
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            **detach,
+        )
+    finally:
+        log.close()
+    return proc.pid
 
 
 def _group_of(pid: int) -> int | None:

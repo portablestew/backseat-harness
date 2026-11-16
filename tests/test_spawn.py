@@ -408,3 +408,80 @@ def test_survivor_cleanup_kills_a_pid_confirmed_at_its_start(monkeypatch):
     killed = _survivor_fakes(monkeypatch, live={4242: 1000.0})
     spawn._kill_survivors([(4242, 1000.0)])
     assert killed == [4242]
+
+
+# --- the CLI --detach launcher (spawn.generate_task_detached_cli) ----------------
+
+
+def test_generate_task_detached_cli_spawns_the_generation_with_log_stdio(
+    monkeypatch, tmp_path
+):
+    seen: dict[str, object] = {}
+
+    def fake_popen(cmd, **kwargs):
+        seen["cmd"] = list(cmd)
+        seen["kwargs"] = kwargs
+
+        class _Proc:
+            pid = 4242
+
+        return _Proc()
+
+    monkeypatch.setattr(spawn.subprocess, "Popen", fake_popen)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    # The CLI parent always passes an existing _gen-* staging dir; the helper
+    # is deliberately strict about that.
+    log_path = tmp_path / "_gen-x" / "generate.log"
+    log_path.parent.mkdir()
+
+    pid = spawn.generate_task_detached_cli(
+        workspace, "claude_code:abc", "_gen-x", log_path
+    )
+
+    assert pid == 4242
+    # Self-invocation: the exact current interpreter and package, the same
+    # argv shape the web launcher's generate_task_detached builds.
+    assert seen["cmd"] == [
+        sys.executable,
+        "-m",
+        "backseat_harness.cli",
+        "-C",
+        str(workspace.resolve()),
+        "generate-task",
+        "claude_code:abc",
+        "--staging",
+        "_gen-x",
+    ]
+    kwargs = seen["kwargs"]
+    assert kwargs["cwd"] == str(workspace.resolve())
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    # The child's output lands in the per-staging log, not DEVNULL.
+    assert kwargs["stderr"] == subprocess.STDOUT
+    log = kwargs["stdout"]
+    assert getattr(log, "mode", "") == "ab"
+    assert log.closed is True
+    assert log_path.exists()
+    if sys.platform == "win32":
+        # Both flags: no console window may be left behind by a generation
+        # started from an interactive provider shell.
+        assert kwargs["creationflags"] == (
+            subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        )
+    else:
+        assert kwargs["start_new_session"] is True
+
+
+def test_generate_task_detached_cli_appends_to_an_existing_log(monkeypatch, tmp_path):
+    def fake_popen(cmd, **kwargs):
+        kwargs["stdout"].write(b"child output\n")
+        return type("_Proc", (), {"pid": 7})()
+
+    monkeypatch.setattr(spawn.subprocess, "Popen", fake_popen)
+    log_path = tmp_path / "generate.log"
+    log_path.write_bytes(b"earlier attempt\n")
+
+    spawn.generate_task_detached_cli(tmp_path, "cmdc:ses", "_gen-y", log_path)
+
+    # Append mode: the log holds every attempt, never just the last one.
+    assert log_path.read_bytes() == b"earlier attempt\nchild output\n"

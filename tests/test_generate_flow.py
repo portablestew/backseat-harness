@@ -13,13 +13,14 @@ from pathlib import Path
 
 from conftest import FakeProvider
 
-from backseat_harness import cli, db, logs, manager
+from backseat_harness import cli, db, logs, manager, spawn
 from backseat_harness.config import load_config
 from backseat_harness.loop import run_task
 from backseat_harness.providers.base import TurnResult
 from backseat_harness.web.services import task as task_service
 
 SOURCE_KEY = "claude_code:abc"
+PLAN_UUID = "12345678-1234-1234-1234-123456789abc"
 #: One assistant-turn sentinel and the full-transcript marker. Neither may reach
 #: the first operator prompt. The user line is quoted into goal.md, which is
 #: intended (R5), so it is not used as a leak marker.
@@ -236,3 +237,218 @@ def test_unapproved_draft_parks_through_the_cli_and_keeps_the_staging_dir(
     assert list((staging / "logs").glob("manager.*.log")), "the park keeps its manager logs"
     [row] = task_service.list_generating(workspace)
     assert (row["status"], row["reason"]) == ("failed", payload["reason"])
+
+
+# --- --plan: the seed invocation's uuid resolves through the session history ----
+
+
+def _patch_plan_source(monkeypatch, mapping: dict[str, str | None]) -> list[str]:
+    """Pin the plan-uuid resolver; records every uuid the CLI asked about."""
+    asked: list[str] = []
+
+    def fake_resolve(uuid, limit=200):
+        asked.append(uuid)
+        return mapping.get(uuid)
+
+    monkeypatch.setattr(cli, "resolve_plan_source_key", fake_resolve)
+    return asked
+
+
+def test_generate_task_plan_resolves_to_the_session_key_and_promotes(
+    workspace, monkeypatch, capsys
+):
+    _register(workspace)
+    asked = _patch_plan_source(monkeypatch, {PLAN_UUID: SOURCE_KEY})
+    _scripted(
+        monkeypatch, workspace,
+        _manager_call(workspace),
+    )
+
+    rc = cli.main(
+        ["--format", "json", "-C", str(workspace), "generate-task", "--plan", PLAN_UUID]
+    )
+
+    assert rc == 0
+    assert asked == [PLAN_UUID]
+    # The resolved key drives the whole unchanged path: the promoted lane's
+    # provenance records it, exactly like a SOURCE_KEY run.
+    lane = workspace / ".backseat" / "tasks" / "token-guard"
+    provenance = json.loads((lane / "manager.json").read_text(encoding="utf-8"))
+    assert provenance["source_key"] == SOURCE_KEY
+
+
+def test_generate_task_plan_without_a_matching_session_is_refused(
+    workspace, monkeypatch, capsys
+):
+    _register(workspace)
+    _patch_plan_source(monkeypatch, {PLAN_UUID: None})
+
+    rc = cli.main(
+        ["--format", "json", "-C", str(workspace), "generate-task", "--plan", PLAN_UUID]
+    )
+
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {
+        "status": "error",
+        "error": f"no session for plan UUID {PLAN_UUID}",
+    }
+    # No staging dir for a source that never resolved.
+    assert not list(
+        (workspace / ".backseat" / "tasks").glob(f"{manager.STAGING_PREFIX}*")
+    )
+
+
+def test_generate_task_source_is_exactly_one_of_source_key_or_plan(
+    workspace, monkeypatch, capsys
+):
+    _register(workspace)
+    _patch_plan_source(monkeypatch, {PLAN_UUID: SOURCE_KEY})
+
+    rc = cli.main(
+        [
+            "--format", "json", "-C", str(workspace),
+            "generate-task", SOURCE_KEY, "--plan", PLAN_UUID,
+        ]
+    )
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "give SOURCE_KEY or --plan, not both"
+
+    rc = cli.main(["--format", "json", "-C", str(workspace), "generate-task"])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "give SOURCE_KEY or --plan UUID"
+
+    # Neither refusal got as far as creating a staging dir.
+    assert not list(
+        (workspace / ".backseat" / "tasks").glob(f"{manager.STAGING_PREFIX}*")
+    )
+
+
+# --- --detach: the CLI-side detached parent -------------------------------------
+
+
+def test_generate_task_detach_refuses_an_unregistered_workspace(workspace, capsys):
+    rc = cli.main(
+        [
+            "--format", "json", "-C", str(workspace),
+            "generate-task", SOURCE_KEY, "--detach",
+        ]
+    )
+
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert "not a registered workspace" in payload["error"]
+    assert not list(
+        (workspace / ".backseat" / "tasks").glob(f"{manager.STAGING_PREFIX}*")
+    )
+
+
+def test_generate_task_detach_refuses_an_already_active_generation(
+    workspace, monkeypatch, capsys
+):
+    _register(workspace)
+    config = load_config(workspace)
+    # A queued staging with no pid is live within the queued grace window:
+    # exactly what a second submit must not double-run.
+    manager.new_staging(config.tasks_dir, SOURCE_KEY, str(workspace))
+
+    rc = cli.main(
+        [
+            "--format", "json", "-C", str(workspace),
+            "generate-task", SOURCE_KEY, "--detach",
+        ]
+    )
+
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == f"a generation for {SOURCE_KEY} is already running"
+    # The refusal creates nothing: the live staging is still the only one.
+    assert len(list(config.tasks_dir.glob(f"{manager.STAGING_PREFIX}*"))) == 1
+
+
+def test_generate_task_detach_spawns_the_child_and_prints_started(
+    workspace, monkeypatch, capsys
+):
+    _register(workspace)
+    _patch_plan_source(monkeypatch, {PLAN_UUID: SOURCE_KEY})
+    spawns: list[dict] = []
+
+    def fake_detached(ws, source_key, staging_name, log_path):
+        spawns.append(
+            {
+                "workspace": Path(ws),
+                "source_key": source_key,
+                "staging_name": staging_name,
+                "log_path": Path(log_path),
+            }
+        )
+        return 4242
+
+    monkeypatch.setattr(spawn, "generate_task_detached_cli", fake_detached)
+
+    rc = cli.main(
+        [
+            "--format", "json", "-C", str(workspace),
+            "generate-task", "--plan", PLAN_UUID, "--detach",
+        ]
+    )
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "started"
+    assert payload["pid"] == 4242
+    staging = Path(payload["staging"])
+    assert staging.parent == (workspace / ".backseat" / "tasks")
+    assert staging.name.startswith(manager.STAGING_PREFIX)
+    # The parent leaves a queued manifest the child picks up and rewrites
+    # with its own pid.
+    manifest = manager.read_manifest(staging)
+    assert manifest["status"] == "queued"
+    assert manifest["source_key"] == SOURCE_KEY
+    # The child runs the plain generation onto that staging, stdio to the
+    # staging's own generate.log.
+    [call] = spawns
+    assert call["source_key"] == SOURCE_KEY
+    assert call["staging_name"] == staging.name
+    assert call["log_path"] == staging / "generate.log"
+    assert call["workspace"].resolve() == workspace.resolve()
+
+
+def test_generate_task_detach_text_output_says_started_with_the_staging_name(
+    workspace, monkeypatch, capsys
+):
+    _register(workspace)
+    _patch_plan_source(monkeypatch, {PLAN_UUID: SOURCE_KEY})
+    monkeypatch.setattr(spawn, "generate_task_detached_cli", lambda *args: 4242)
+
+    rc = cli.main(
+        ["-C", str(workspace), "generate-task", "--plan", PLAN_UUID, "--detach"]
+    )
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert out.startswith("started\n")
+    assert "Staging:" in out
+
+
+def test_generate_task_detach_refuses_an_explicit_staging_dir(
+    workspace, monkeypatch, capsys
+):
+    # --detach creates its own staging: an explicit --staging is the web
+    # launcher's shape (which never passes --detach) and the combination is
+    # refused rather than silently ignored.
+    _register(workspace)
+    _patch_plan_source(monkeypatch, {PLAN_UUID: SOURCE_KEY})
+
+    rc = cli.main(
+        [
+            "--format", "json", "-C", str(workspace),
+            "generate-task", "--plan", PLAN_UUID, "--staging", "_gen-x", "--detach",
+        ]
+    )
+
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "--detach creates its own staging dir; drop --staging"

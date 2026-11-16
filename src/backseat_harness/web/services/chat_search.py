@@ -136,6 +136,7 @@ class SessionSearchResult:
     marker_id: str = ""  # backseat task root UUID (task chats)
     operator_slug: str = ""  # task slug (operator chats)
     ask_slug: str = ""  # task slug (ask sessions)
+    plan_uuid: str = ""  # plan-session uuid (plan sessions, classify "other")
 
 
 def _normalize(path: str | Path) -> str:
@@ -397,6 +398,7 @@ def search_all_sessions(query: str = "", limit: int = 200) -> list[SessionSearch
             marker_id = ""
             operator_slug = ""
             ask_slug = ""
+            plan_uuid = ""
         else:
             # One scoped read of the first user message feeds the classification
             # and both marker extractions: the identity marker lives only there,
@@ -411,6 +413,7 @@ def search_all_sessions(query: str = "", limit: int = 200) -> list[SessionSearch
             marker_id = parsed_marker[0] if parsed_marker else ""
             operator_slug = marker.parse_operator_marker(head) or ""
             ask_slug = marker.parse_ask_marker(head) or ""
+            plan_uuid = marker.parse_plan_marker(head) or ""
 
         # Absolute workspace dir: ``ChatRef.project`` is only a basename, so the
         # dir is recovered from the provider's own store (the homepage search
@@ -434,9 +437,35 @@ def search_all_sessions(query: str = "", limit: int = 200) -> list[SessionSearch
             marker_id=marker_id,
             operator_slug=operator_slug,
             ask_slug=ask_slug,
+            plan_uuid=plan_uuid,
         ))
 
     return results
+
+
+def resolve_plan_source_key(plan_uuid: str, limit: int = 200) -> str | None:
+    """The ``provider:conversation_id`` a plan session's uuid resolves to, or None.
+
+    The ✨ Plan seed (``web/routes/plan.py``) writes one uuid twice: into the
+    ``PLAN SESSION`` marker of the session's first user message and into the
+    prompt's ``generate-task --plan <uuid> --detach`` invocation. This is the
+    lookup that closes that loop: the CLI's ``--plan`` resolves the uuid back
+    to the session key, and the existing generation then distils that session.
+
+    Newest first (``search_all_sessions`` order); a uuid names exactly one
+    session, so the first match is it. No classification branch: a plan
+    session classifies ``other`` (step 4), which is why it is still in the
+    results at all -- adding a filter here would hide the very sessions this
+    resolves. An unknown uuid (or one whose transcript is not yet persisted,
+    or outside the window ``limit`` covers) returns None and the caller
+    refuses.
+    """
+    if not plan_uuid:
+        return None
+    for result in search_all_sessions(query="", limit=limit):
+        if result.plan_uuid == plan_uuid:
+            return result.key
+    return None
 
 
 # Map from chat-mother-forker provider key to backseat-harness fork provider name.

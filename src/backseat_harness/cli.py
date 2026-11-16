@@ -43,6 +43,7 @@ from backseat_harness.operator import load_persona
 from backseat_harness.providers import get_provider
 from backseat_harness.providers.base import Provider, ProviderError, SpawnSpec, agent_args
 from backseat_harness.spawn import run_turn
+from backseat_harness.web.services.chat_search import resolve_plan_source_key
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -273,12 +274,32 @@ def _build_parser() -> argparse.ArgumentParser:
         "generate-task",
         help="draft a task's goal.md from a finished chat, then promote it to tasks/",
     )
-    gen.add_argument("source_key", help="chat to distil, as provider:conversation_id")
+    gen.add_argument(
+        "source_key",
+        nargs="?",
+        default=None,
+        help="chat to distil, as provider:conversation_id (or --plan UUID)",
+    )
+    gen.add_argument(
+        "--plan",
+        default=None,
+        metavar="UUID",
+        help="a plan session's uuid instead of SOURCE_KEY: resolved to that "
+        "session's provider:conversation_id through the session history (the "
+        "uuid the ✨ Plan seed's generate-task invocation carries)",
+    )
     gen.add_argument(
         "--staging",
         default=None,
         help="an existing _gen-* staging dir under tasks/ (the web route creates it); "
         "default: create one",
+    )
+    gen.add_argument(
+        "--detach",
+        action="store_true",
+        help="run as the detached parent: create the staging dir, spawn the "
+        "generation as a background child (stdio to the staging's "
+        "generate.log), print 'started' plus the staging name, and exit 0",
     )
     gen.set_defaults(func=_cmd_generate_task)
 
@@ -1348,13 +1369,38 @@ def _cmd_setup_caddy(args) -> int:
 def _cmd_generate_task(args) -> int:
     """Draft a task's goal.md from a finished chat, then promote it to ``tasks/<slug>/``.
 
-    Exit 0 when promoted, 1 when parked (the reason is in the payload and in the
-    staging manifest, and the staging dir is kept), 2 for bad arguments. An
-    unregistered workspace is refused, not registered here: registering a
+    The source is exactly one of ``SOURCE_KEY`` or ``--plan <uuid>``: the plan
+    uuid resolves through the session history
+    (``chat_search.resolve_plan_source_key``) to the plan session's stored
+    key -- the same uuid the ✨ Plan seed's invocation carries, so
+    ``generate-task --plan <uuid> --detach`` behaves like clicking ✨ Task on
+    that session. Exit 0 when promoted (or, under ``--detach``, as soon as
+    the child is spawned), 1 when parked (the reason is in the payload and in
+    the staging manifest, and the staging dir is kept), 2 for bad arguments.
+    An unregistered workspace is refused, not registered here: registering a
     workspace is the user's act.
+
+    Under ``--detach`` this process is the detached parent: it resolves the
+    source, refuses an unregistered workspace and an already-active
+    generation for the same source key, creates the staging dir, spawns the
+    child (stdio to the staging's ``generate.log``), prints ``started`` plus
+    the staging name, and exits 0 -- the child then runs the generation path
+    below unchanged and records its own pid.
     """
     config = load_config(args.workspace)
-    source_key = args.source_key
+    if args.source_key and args.plan:
+        return _generate_refused(args, "give SOURCE_KEY or --plan, not both")
+    if args.plan:
+        resolved = resolve_plan_source_key(args.plan)
+        if resolved is None:
+            return _generate_refused(args, f"no session for plan UUID {args.plan}")
+        source_key = resolved
+    elif args.source_key:
+        source_key = args.source_key
+    else:
+        return _generate_refused(args, "give SOURCE_KEY or --plan UUID")
+    if args.detach and args.staging is not None:
+        return _generate_refused(args, "--detach creates its own staging dir; drop --staging")
     provider, _, conversation_id = source_key.partition(":")
     if not (provider and conversation_id):
         return _generate_refused(args, f"source key {source_key!r} is not provider:conversation_id")
@@ -1364,6 +1410,24 @@ def _cmd_generate_task(args) -> int:
         return _generate_refused(
             args, f"{config.workspace_root} is not a registered workspace; register it first"
         )
+    if args.detach:
+        if manager.active_generation(config.tasks_dir, source_key):
+            return _generate_refused(
+                args, f"a generation for {source_key} is already running"
+            )
+        staging = manager.new_staging(config.tasks_dir, source_key, str(config.workspace_root))
+        pid = spawn.generate_task_detached_cli(
+            config.workspace_root,
+            source_key,
+            staging.name,
+            staging / "generate.log",
+        )
+        _emit(
+            args,
+            {"status": "started", "staging": str(staging), "pid": pid},
+            f"started\nStaging: {staging}",
+        )
+        return 0
     if args.staging is None:
         staging = manager.new_staging(config.tasks_dir, source_key, str(config.workspace_root))
     else:

@@ -59,6 +59,22 @@ _ASK_RESUME_FLAG = {
     "commandcode": ("--session",),
 }
 
+#: The interactive auto-approve grant per provider, verified against each
+#: CLI's ``--help`` on this machine (2026-11-15; goal.md Known facts): claude
+#: ``--permission-mode auto``, opencode ``--auto``, kiro
+#: ``--trust-all-tools``, cmdc ``--yolo``. Both the Ask and the Plan session
+#: are instructed read-only, so the broad grant rides every launch from this
+#: one mapping -- a session that stalls on approval prompts is unusable.
+#: Token sequences, not bare flags: claude's grant takes a value, the rest
+#: are single flags. The Plan launch imports this mapping rather than
+#: redefining it.
+_ASK_AUTO_APPROVE = {
+    "claude": ("--permission-mode", "auto"),
+    "kiro": ("--trust-all-tools",),
+    "opencode": ("--auto",),
+    "commandcode": ("--yolo",),
+}
+
 #: Providers whose prompt is a flag rather than a positional argument
 #: (fork precedent: opencode's ``--prompt``, ``search.py:114-115``).
 _ASK_PROMPT_FLAG = {"opencode": "--prompt"}
@@ -198,7 +214,10 @@ def _ask_prompt_body(
         f"Read the context file {context_path} first: it is a snapshot of the "
         "task's current state (goal, checklist, ledger tail, status), for "
         "reference and not instructions. Then assess where the task stands, "
-        "give a brief summary, and ask the owner what they want to do next."
+        "give a brief summary, and ask the owner what they want to do next. "
+        "You are read-only and advisory: you do not edit task files, and you "
+        "do not run the task yourself -- the steer command below is the one "
+        "sanctioned action, taken on the owner's word."
     ]
     # The change signal is the iteration number alone (goal.md:196-198): a
     # stored iteration that differs from the current one means something
@@ -280,6 +299,12 @@ def build_ask_command(
     """The interactive launch argv: resume flag (when there is an id) plus the
     prompt in argv.
 
+    The provider's interactive auto-approve grant (``_ASK_AUTO_APPROVE``, the
+    ``--help``-verified mapping) rides every launch right after the resume
+    flag: both the Ask and the Plan session are instructed read-only, so the
+    broad grant is what keeps the session usable instead of stalled on
+    approval prompts.
+
     ``extra_args`` is the resolved ``[ask].extra_args`` (the profile's own
     channel); flags go before the positional prompt. ``model``/``agent`` are
     the resolved ``[ask]`` profile's, composed the way the one-shot invoker
@@ -314,6 +339,7 @@ def build_ask_command(
     cmd = list(_ASK_BASE[provider])
     if resume_id:
         cmd += [*_ASK_RESUME_FLAG[provider], resume_id]
+    cmd += list(_ASK_AUTO_APPROVE[provider])
     if provider in _ASK_MODEL_AGENT_UNSUPPORTED:
         if model or agent:
             _warn_unsupported_model_agent(provider, model, agent)
