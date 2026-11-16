@@ -29,6 +29,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 import psutil
@@ -143,7 +144,8 @@ def _build_parser() -> argparse.ArgumentParser:
     takeover.set_defaults(func=_cmd_takeover)
 
     status = sub.add_parser("status", help="show a task's current state")
-    status.add_argument("slug")
+    status.add_argument("slug", nargs="?")
+    status.add_argument("--json", action="store_true")
     status.set_defaults(func=_cmd_status)
 
     ls = sub.add_parser("list", help="list task lanes")
@@ -773,7 +775,72 @@ def _cmd_takeover(args) -> int:
     return 0 if result.status.value in {"complete", "blocked"} else 1
 
 
+def _status_envelope(args) -> int:
+    """Emit `status`'s ``{generated_at, tasks}`` envelope (2-plan §1).
+
+    Envelope mode is no slug or ``--json``: no slug lists every lane that has a
+    ``state.json`` (never-run lanes omitted), ``<slug> --json`` covers just that
+    task and prints the empty envelope with the diagnostic on stderr when it has
+    no state. stdout carries only the envelope, so this bypasses ``_emit`` —
+    ``--format`` does not apply here, and ``--json`` outranks it (OP-D2).
+    """
+    if args.slug is None:
+        config = load_config(args.workspace)
+        tasks_dir = config.tasks_dir
+        slugs = (
+            sorted(
+                p.name
+                for p in tasks_dir.iterdir()
+                if p.is_dir() and (p / "state.json").is_file()
+            )
+            if tasks_dir.exists()
+            else []
+        )
+        lanes = [(slug, config.task_paths(slug)) for slug in slugs]
+        diagnostic, code = None, 0
+    else:
+        config = load_config(args.workspace, args.slug)
+        paths = config.task_paths(args.slug)
+        if paths.state.exists():
+            lanes = [(args.slug, paths)]
+            diagnostic, code = None, 0
+        else:
+            lanes = []
+            diagnostic, code = f"No state for task '{args.slug}'", 1
+
+    tasks = []
+    with db.open_db() as conn:
+        for slug, paths in lanes:
+            state = storage.load_state(paths, slug)
+            task_relpath = paths.root.relative_to(config.workspace_root).as_posix()
+            row = db.get_task(conn, config.workspace_root, task_relpath)
+            tasks.append(
+                {
+                    "slug": slug,
+                    "state": state.status.value,
+                    "iteration": state.iteration,
+                    "running": row is not None
+                    and db.pid_live(row["harness_pid"], row["harness_start"]),
+                }
+            )
+
+    json.dump(
+        {
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "tasks": tasks,
+        },
+        sys.stdout,
+        indent=2,
+    )
+    sys.stdout.write("\n")
+    if diagnostic is not None:
+        print(diagnostic, file=sys.stderr)
+    return code
+
+
 def _cmd_status(args) -> int:
+    if args.json or args.slug is None:
+        return _status_envelope(args)
     config = load_config(args.workspace, args.slug)
     paths = config.task_paths(args.slug)
     if not paths.state.exists():
