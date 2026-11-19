@@ -1,6 +1,6 @@
-"""Process registry: ``~/.backseat/db.sqlite`` (workspaces, tasks, kv).
+"""Process registry: ``~/.backseat/db.sqlite`` (workspaces, tasks, kv, requests).
 
-The daemon's shared store, written only by the harness. Three tables:
+The daemon's shared store, written only by the harness. Four tables:
 
 * ``workspaces`` — every registered workspace dir path (absolute, resolved).
 * ``tasks`` — one row per *running* task: harness pid+start plus the
@@ -11,6 +11,9 @@ The daemon's shared store, written only by the harness. Three tables:
   from models.py carried as a kv row) and ``workspaces-version``, a counter
   that changes iff the workspace *set* changes — the daemon's discovery scan
   compares its cached copy to know when to re-read the workspaces table.
+* ``requests`` — durable handoff rows a session CLI enqueues for the running
+  daemon (2-plan §a): a ``run`` restart with its brief, or a ``generate``
+  staging to run. Consume-once: the daemon selects and deletes at take.
 
 Liveliness is always pid *and* start time (``psutil.Process.create_time``):
 a bare pid check would pass for an unrelated process that reused a dead
@@ -90,6 +93,15 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS kv (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS requests (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind         TEXT NOT NULL,
+    workspace    TEXT NOT NULL,
+    slug         TEXT,
+    brief        TEXT,
+    interrupt    INTEGER NOT NULL DEFAULT 0,
+    staging_name TEXT
 );
 """
 
@@ -378,6 +390,77 @@ def _workspace_id(conn: sqlite3.Connection, path: Path | str) -> int | None:
         "SELECT id FROM workspaces WHERE path = ?", (_normalize(path),)
     ).fetchone()
     return row["id"] if row is not None else None
+
+
+# --- requests (daemon handoff) -----------------------------------------------
+
+
+def enqueue_request(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    workspace: Path | str,
+    slug: str | None = None,
+    brief: str | None = None,
+    interrupt: bool = False,
+    staging_name: str | None = None,
+) -> int:
+    """Insert one durable handoff request for the running daemon; return its row id.
+
+    The connection is autocommit (``connect``, ``isolation_level=None``), so
+    the ``INSERT`` is committed when this returns — the caller may report
+    success only afterwards (2-plan §b, DoD 3). ``workspace`` is stored
+    normalized, the same form every workspace row and the daemon's adopted
+    set use, so the daemon's per-workspace consumption matches by string
+    equality.
+    """
+    cur = conn.execute(
+        "INSERT INTO requests (kind, workspace, slug, brief, interrupt, staging_name) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            kind,
+            _normalize(workspace),
+            slug,
+            brief,
+            1 if interrupt else 0,
+            staging_name,
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def consume_requests(conn: sqlite3.Connection, workspace: Path | str) -> list[dict]:
+    """Take every pending request for ``workspace``, oldest first (2-plan §a).
+
+    Consume-once: the rows are selected and then deleted on this connection
+    before the list is returned, so a caller that then fails to act on a
+    taken request has lost it by design — the failure is the caller's to
+    log, and the request is never retried. Only the daemon consumes, from
+    its single-threaded pump, so select and delete cannot race a second
+    taker.
+    """
+    rows = conn.execute(
+        "SELECT id, kind, workspace, slug, brief, interrupt, staging_name "
+        "FROM requests WHERE workspace = ? ORDER BY id",
+        (_normalize(workspace),),
+    ).fetchall()
+    for row in rows:
+        conn.execute("DELETE FROM requests WHERE id = ?", (row["id"],))
+    return [dict(row) for row in rows]
+
+
+def pending_request_workspaces(conn: sqlite3.Connection) -> set[str]:
+    """The workspaces holding at least one pending request (2-plan §c).
+
+    The wake gate: only these workspaces' check-ins re-arm when the registry
+    file moves, so an ordinary registry write — the sweep's deletes, a
+    spawned run's claim and provider records — cannot reset a check-in
+    cadence a request insert did not mean to move.
+    """
+    return {
+        row["workspace"]
+        for row in conn.execute("SELECT DISTINCT workspace FROM requests")
+    }
 
 
 # --- tasks ----------------------------------------------------------------

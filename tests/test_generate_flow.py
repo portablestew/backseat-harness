@@ -452,3 +452,90 @@ def test_generate_task_detach_refuses_an_explicit_staging_dir(
     assert rc == 2
     payload = json.loads(capsys.readouterr().out)
     assert payload["error"] == "--detach creates its own staging dir; drop --staging"
+
+
+# --- --detach with the daemon: enqueue vs fallback (2-plan §b/§d; V2, V3) --------
+
+
+class _GuardProc:
+    """psutil.Process stand-in: live at the recorded start (the daemon guard)."""
+
+    def is_running(self) -> bool:
+        return True
+
+    def create_time(self) -> float:
+        return 9000.0
+
+
+def test_generate_task_detach_enqueues_with_a_live_daemon_and_never_spawns(
+    workspace, monkeypatch, capsys
+):
+    """V2/V9: with a live daemon the ``--detach`` parent keeps its gates and
+    staging-first order, then enqueues a durable generate request — the spawn
+    never happens, the manifest stays ``queued``, and the row is read back
+    through a fresh connection after main() reported success (DoD 3)."""
+    _register(workspace)
+    _patch_plan_source(monkeypatch, {PLAN_UUID: SOURCE_KEY})
+    with db.open_db() as conn:
+        db.claim_daemon(conn, 900, 9000.0)
+    monkeypatch.setattr(db, "_process", lambda pid: _GuardProc())
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("a daemon-owned detach must not spawn locally")
+
+    monkeypatch.setattr(spawn, "generate_task_detached_cli", _boom)
+
+    rc = cli.main(
+        [
+            "--format", "json", "-C", str(workspace),
+            "generate-task", "--plan", PLAN_UUID, "--detach",
+        ]
+    )
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "started"
+    assert payload["daemon_owned"] is True
+    staging = Path(payload["staging"])
+    assert staging.parent == (workspace / ".backseat" / "tasks")
+    manifest = manager.read_manifest(staging)
+    assert manifest["status"] == "queued"
+    assert manifest["source_key"] == SOURCE_KEY
+
+    with db.open_db() as conn:  # fresh connection: the row outlived the CLI
+        (row,) = [
+            dict(r) for r in conn.execute("SELECT kind, workspace, staging_name FROM requests")
+        ]
+    assert row == {
+        "kind": "generate",
+        "workspace": str(workspace.resolve()),
+        "staging_name": staging.name,
+    }
+
+
+def test_generate_task_detach_without_a_daemon_spawns_with_a_warning(
+    workspace, monkeypatch, capsys
+):
+    """V3: no live daemon keeps today's detached spawn — same payload fields
+    the old tests pin — with a not-daemon-owned warning on stderr and no
+    request row left behind."""
+    _register(workspace)
+    _patch_plan_source(monkeypatch, {PLAN_UUID: SOURCE_KEY})
+    monkeypatch.setattr(spawn, "generate_task_detached_cli", lambda *args: 4242)
+
+    rc = cli.main(
+        [
+            "--format", "json", "-C", str(workspace),
+            "generate-task", "--plan", PLAN_UUID, "--detach",
+        ]
+    )
+
+    assert rc == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["status"] == "started"
+    assert payload["pid"] == 4242
+    assert payload["daemon_owned"] is False
+    assert "not daemon-owned" in captured.err
+    with db.open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0

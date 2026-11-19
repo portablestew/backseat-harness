@@ -750,6 +750,9 @@ def test_steer_records_a_remark_on_a_live_lane_and_never_touches_lane_files(
 
     assert storage.read_owner_remarks(paths) == ["Keep the budget."]
     assert _lane_hashes(paths) == before
+    # The remark path is untouched by the handoff work: no request row (V7).
+    with db.open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
 
 
 def test_steer_interrupt_stops_a_live_lane_and_runs_with_the_brief(
@@ -865,6 +868,88 @@ def test_steer_interrupt_detaches_by_default(tmp_path, monkeypatch, capsys):
     assert payload["detached"] is True
     assert payload["interrupt"] is True
     assert payload["pid"] == 4343
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["plain", "interrupt"])
+def test_steer_restart_enqueues_with_a_live_daemon_and_never_spawns(
+    tmp_path, monkeypatch, capsys, interrupt
+):
+    """V1/V9: with a live daemon the restart is a durable request row, not a
+    local spawn. The success payload and the row are both observed, the row
+    through a fresh connection after main() returned — DoD 3's ordering
+    evidence — and ``--interrupt`` rides the row for DoD 1's included form."""
+    import backseat_harness.cli as cli
+
+    assert main(["-C", str(tmp_path), "init", "a", "Goal"]) == 0
+    with db.open_db() as conn:
+        db.claim_daemon(conn, 900, 9000.0)
+    _seat(monkeypatch, {900: 9000.0}, [])
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("a daemon-owned restart must not spawn locally")
+
+    monkeypatch.setattr(cli.spawn, "run_detached", _boom)
+    capsys.readouterr()  # drop `init`'s output
+
+    argv = ["-C", str(tmp_path), "--format", "json", "steer", "a", "brief"]
+    if interrupt:
+        argv.append("--interrupt")
+    rc = main(argv)
+    assert rc == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["restarted"] is True
+    assert payload["daemon_owned"] is True
+    assert "not daemon-owned" not in captured.err
+
+    with db.open_db() as conn:  # fresh connection: the row outlived the CLI
+        (row,) = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT kind, workspace, slug, brief, interrupt FROM requests"
+            )
+        ]
+    assert row == {
+        "kind": "run",
+        "workspace": str(tmp_path.resolve()),
+        "slug": "a",
+        "brief": "brief",
+        "interrupt": 1 if interrupt else 0,
+    }
+
+
+def test_steer_restart_without_a_daemon_detaches_with_a_warning(
+    tmp_path, monkeypatch, capsys
+):
+    """V3: no live daemon keeps today's detached spawn — same argv shape the
+    old tests pin — with a not-daemon-owned warning on stderr and no request
+    row left behind."""
+    import backseat_harness.cli as cli
+
+    seen = {}
+
+    def fake_detached(workspace, slug, brief=None, **kwargs):
+        seen.update(workspace=workspace, slug=slug, brief=brief, **kwargs)
+        return spawn.DetachedRun(
+            pid=4242,
+            log_path=tmp_path / ".backseat" / "tasks" / "a" / "daemon.log",
+        )
+
+    monkeypatch.setattr(cli.spawn, "run_detached", fake_detached)
+    assert main(["-C", str(tmp_path), "init", "a", "Goal"]) == 0
+    capsys.readouterr()
+
+    rc = main(["-C", str(tmp_path), "--format", "json", "steer", "a", "brief"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["detached"] is True
+    assert payload["daemon_owned"] is False
+    assert payload["pid"] == 4242
+    assert seen["brief"] == "brief"
+    assert "not daemon-owned" in captured.err
+    with db.open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
 
 
 def test_steer_refuses_an_unknown_slug_and_an_empty_brief(tmp_path, capsys):

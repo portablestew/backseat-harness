@@ -468,8 +468,21 @@ def _claim_or_interrupt(
     return None, True
 
 
+def _daemon_live() -> bool:
+    """Whether a live daemon holds the single-instance guard row right now.
+
+    The guard row is the only record of a daemon that is actually running
+    (the ``daemon status``/``install`` commands read it the same way), so
+    liveness is pid live at its recorded start — the same rule everywhere
+    else in the registry.
+    """
+    with db.open_db() as conn:
+        record = db._daemon_record(conn)
+    return record is not None and db.pid_live(record["pid"], record["start"])
+
+
 def _cmd_steer(args) -> int:
-    """One steering command, three policies, decided by the registry's live claim.
+    """One steering command, decided by the registry's live claim.
 
     The claim row is the only "in progress" signal: a ``continue`` state with no
     live harness is resumable, not running. On a live lane the brief is recorded
@@ -477,7 +490,10 @@ def _cmd_steer(args) -> int:
     a second writer to ``checklist.json``/``state.json``/``binding.json``, which
     the loop owns via read-modify-write -- unless ``--interrupt`` explicitly opts
     into stopping the holder. A not-live lane (or an interrupted one) restarts
-    with the brief through the exact ``run`` path, claim and journal included.
+    with the brief through ``run``'s whole machinery -- sweep, claim, journal,
+    loop: ``--foreground`` runs it here; otherwise a live daemon owns it via a
+    durable request row, and with no daemon it is spawned detached locally with
+    a not-daemon-owned warning.
     """
     config = load_config(args.workspace, args.slug)
     paths = config.task_paths(args.slug)
@@ -507,35 +523,66 @@ def _cmd_steer(args) -> int:
     # Not live (restart with the brief), or live with an explicit --interrupt
     # (stop the holder, then claim): both are exactly `run`'s job, so the brief
     # rides run's whole machinery -- sweep, claim, journal, loop.
-    if not args.foreground:
-        launched = spawn.run_detached(
-            config.workspace_root,
-            args.slug,
-            brief,
-            interrupt=bool(args.interrupt),
-            hidden=True,
-        )
+    if args.foreground:
+        run_args = argparse.Namespace(**vars(args))
+        run_args.goal = brief
+        run_args.prompt = None
+        return _cmd_run(run_args)
+
+    if _daemon_live():
+        # Durable handoff: the row commits here, before anything is printed,
+        # so closing this session cannot lose the restart (2-plan §b, DoD 3).
+        # The daemon consumes it as its own work and spawns `run` itself.
+        with db.open_db() as conn:
+            db.enqueue_request(
+                conn,
+                kind="run",
+                workspace=config.workspace_root,
+                slug=args.slug,
+                brief=brief,
+                interrupt=bool(args.interrupt),
+            )
         payload = {
             "slug": args.slug,
             "recorded": False,
             "restarted": True,
-            "detached": True,
+            "daemon_owned": True,
             "interrupt": bool(args.interrupt),
-            "pid": launched.pid,
-            "log": str(launched.log_path),
         }
-        _emit(
-            args,
-            payload,
-            f"Started run for '{args.slug}' in the background "
-            f"(pid {launched.pid}; see {launched.log_path})",
-        )
+        _emit(args, payload, f"Queued run for '{args.slug}' with the running daemon")
         return 0
 
-    run_args = argparse.Namespace(**vars(args))
-    run_args.goal = brief
-    run_args.prompt = None
-    return _cmd_run(run_args)
+    # No live daemon: today's detached local spawn, which stays a descendant
+    # of this session's CLI and dies with its teardown -- warned, not silent.
+    launched = spawn.run_detached(
+        config.workspace_root,
+        args.slug,
+        brief,
+        interrupt=bool(args.interrupt),
+        hidden=True,
+    )
+    print(
+        "[warn] steer: run is not daemon-owned; it will not survive closing "
+        "this session",
+        file=sys.stderr,
+    )
+    payload = {
+        "slug": args.slug,
+        "recorded": False,
+        "restarted": True,
+        "detached": True,
+        "daemon_owned": False,
+        "interrupt": bool(args.interrupt),
+        "pid": launched.pid,
+        "log": str(launched.log_path),
+    }
+    _emit(
+        args,
+        payload,
+        f"Started run for '{args.slug}' in the background "
+        f"(pid {launched.pid}; see {launched.log_path})",
+    )
+    return 0
 
 
 @contextmanager
@@ -1478,12 +1525,15 @@ def _cmd_generate_task(args) -> int:
     An unregistered workspace is refused, not registered here: registering a
     workspace is the user's act.
 
-    Under ``--detach`` this process is the detached parent: it resolves the
-    source, refuses an unregistered workspace and an already-active
-    generation for the same source key, creates the staging dir, spawns the
-    child (stdio to the staging's ``generate.log``), prints ``started`` plus
-    the staging name, and exits 0 -- the child then runs the generation path
-    below unchanged and records its own pid.
+    Under ``--detach`` with a live daemon, this process is the enqueuer: it
+    resolves the source, refuses an unregistered workspace and an
+    already-active generation for the same source key, creates the staging
+    dir, records a durable request row for the running daemon (which spawns
+    the generation as its own child), prints ``started`` plus the staging
+    name, and exits 0. Without a live daemon it stays today's detached
+    parent -- it spawns the child itself (stdio to the staging's
+    ``generate.log``) behind a not-daemon-owned warning -- and the child then
+    runs the generation path below unchanged and records its own pid.
     """
     config = load_config(args.workspace)
     if args.source_key and args.plan:
@@ -1514,15 +1564,43 @@ def _cmd_generate_task(args) -> int:
                 args, f"a generation for {source_key} is already running"
             )
         staging = manager.new_staging(config.tasks_dir, source_key, str(config.workspace_root))
+        if _daemon_live():
+            # Durable handoff, staged first: the queued manifest (with its
+            # source_key) is already on disk above, and the request row
+            # commits before anything is printed (2-plan §b, DoD 3). The
+            # daemon consumes it and spawns the generation itself.
+            with db.open_db() as conn:
+                db.enqueue_request(
+                    conn,
+                    kind="generate",
+                    workspace=config.workspace_root,
+                    staging_name=staging.name,
+                )
+            _emit(
+                args,
+                {"status": "started", "staging": str(staging), "daemon_owned": True},
+                f"started\nStaging: {staging}",
+            )
+            return 0
         pid = spawn.generate_task_detached_cli(
             config.workspace_root,
             source_key,
             staging.name,
             staging / "generate.log",
         )
+        print(
+            "[warn] generate-task: generation is not daemon-owned; it will "
+            "not survive closing this session",
+            file=sys.stderr,
+        )
         _emit(
             args,
-            {"status": "started", "staging": str(staging), "pid": pid},
+            {
+                "status": "started",
+                "staging": str(staging),
+                "pid": pid,
+                "daemon_owned": False,
+            },
             f"started\nStaging: {staging}",
         )
         return 0

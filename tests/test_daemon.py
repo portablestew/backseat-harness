@@ -13,6 +13,7 @@ a 10ms test cadence.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -573,6 +574,118 @@ def test_a_recycled_provider_pid_is_swept_without_killing(
         assert db.list_tasks(conn) == []
     assert len(spawns) == 1
     assert spawns[0][0][-2:] == ["run", "resume"]
+
+
+# --- request consumption (2-plan §c; V4, V5, V6, V8) -----------------------------
+
+
+def test_a_run_request_is_consumed_and_spawned_with_its_brief(
+    workspace: Path, daemon: Daemon, spawns
+):
+    """V4: the daemon takes the row and spawns ``run`` itself — the argv tail
+    is exactly the order ``spawn.run_detached`` builds (spawn.py:65-69), and
+    the row is gone: consumed once."""
+    ws = _register(workspace)
+    with db.open_db() as conn:
+        db.enqueue_request(
+            conn, kind="run", workspace=ws, slug="a", brief="brief", interrupt=True
+        )
+
+    daemon.check_in(ws)
+
+    assert len(spawns) == 1
+    argv, kwargs = spawns[0]  # the spawns fixture records (argv, kwargs) tuples
+    assert argv[-4:] == ["run", "a", "--interrupt", "brief"]
+    assert "-C" in argv and ws in argv
+    assert kwargs["cwd"] == ws
+    with db.open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
+def test_a_generate_request_is_consumed_and_spawned_for_its_staging(
+    workspace: Path, daemon: Daemon, monkeypatch
+):
+    """V5: the daemon spawns the generation through
+    ``generate_task_detached_cli`` for the staging the request names, reading
+    ``source_key`` off the queued manifest the CLI parent wrote."""
+    ws = _register(workspace)
+    tasks = workspace / ".backseat" / "tasks"
+    staging = manager.new_staging(tasks, "claude_code:abc", str(workspace))
+    calls: list[tuple] = []
+
+    def fake_detached_cli(ws_arg, source_key, staging_name, log_path):
+        calls.append((ws_arg, source_key, staging_name, log_path))
+        return 4242
+
+    monkeypatch.setattr(daemon_mod, "generate_task_detached_cli", fake_detached_cli)
+    with db.open_db() as conn:
+        db.enqueue_request(
+            conn, kind="generate", workspace=ws, staging_name=staging.name
+        )
+
+    daemon.check_in(ws)
+
+    assert calls == [(ws, "claude_code:abc", staging.name, staging / "generate.log")]
+    with db.open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
+def test_a_spawn_failure_is_logged_and_the_request_is_never_retried(
+    workspace: Path, daemon: Daemon, monkeypatch, caplog
+):
+    """V6: consume-once with swallow-and-log — the row is gone at take, the
+    failure is a ``daemon``-logger ERROR record, and ``check_in`` does NOT
+    raise: the per-item catch in ``_consume_requests`` keeps it inside, so
+    the request is never retried."""
+    ws = _register(workspace)
+    with db.open_db() as conn:
+        db.enqueue_request(conn, kind="run", workspace=ws, slug="a", brief="brief")
+
+    def boom(self, *args, **kwargs):
+        raise RuntimeError("spawn exploded")
+
+    monkeypatch.setattr(Daemon, "_spawn", boom)
+    # No pytest.raises: a request-spawn failure must not fail the check-in.
+    with caplog.at_level(logging.ERROR, logger="daemon"):
+        daemon.check_in(ws)
+
+    assert any(
+        record.name == "daemon"
+        and record.levelno == logging.ERROR
+        and "request spawn failed" in record.getMessage()
+        for record in caplog.records
+    )
+    with db.open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
+def test_a_request_resumes_a_blocked_lane_the_picker_would_never_pick(
+    workspace: Path, daemon: Daemon, spawns
+):
+    """V8 boundary: the request path bypasses the lane picker without
+    changing it — a blocked lane runs on the owner's explicit word while
+    ``_pick_lane`` still reads it ineligible, before and after."""
+    ws = _register(workspace)
+    tasks = workspace / ".backseat" / "tasks"
+    _lane(
+        tasks,
+        "blocked",
+        state={"slug": "blocked", "status": "blocked"},
+        mtime=time.time() - 500,
+    )
+    assert daemon_mod._pick_lane(tasks) is None
+
+    with db.open_db() as conn:
+        db.enqueue_request(
+            conn, kind="run", workspace=ws, slug="blocked", brief="new answer"
+        )
+
+    daemon.check_in(ws)
+
+    assert len(spawns) == 1
+    assert spawns[0][0][-3:] == ["run", "blocked", "new answer"]
+    # The picker itself is untouched: blocked still reads ineligible.
+    assert daemon_mod._pick_lane(tasks) is None
 
 
 # --- file watching (goal:54-62, 2-plan §4) --------------------------------------

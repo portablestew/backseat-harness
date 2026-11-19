@@ -65,11 +65,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from backseat_harness import config, db, exitwatch, jobs, storage
+from backseat_harness import config, db, exitwatch, jobs, manager, storage
 from backseat_harness.config import TaskPaths
 from backseat_harness.models import TaskStatus
 from backseat_harness.scheduler import FILE_POLL_S, Scheduler
-from backseat_harness.spawn import cli_argv
+from backseat_harness.spawn import cli_argv, generate_task_detached_cli
 
 #: Discovery cadence, and the default gap between workspace check-ins
 #: (goal:31 "now + 30 minutes", goal:52 "now + 30 minutes").
@@ -270,16 +270,32 @@ def _live_pids(workspace: str) -> list[tuple[int, float | None]]:
     return live
 
 
-def _run_argv(workspace: str, slug: str, *, debug: bool = False) -> list[str]:
+def _run_argv(
+    workspace: str,
+    slug: str,
+    *,
+    debug: bool = False,
+    brief: str | None = None,
+    interrupt: bool = False,
+) -> list[str]:
     """argv for the backgrounded run, launched through :func:`cli_argv`.
 
     ``debug`` forwards this daemon's own --debug: with it, the lane's
     daemon.log carries the per-step timing lines, so a run that dies
     between two steps shows exactly which step it was in rather than only
-    the last iteration header.
+    the last iteration header. ``--debug`` is a root-level flag and rides
+    before the subcommand; a request restart's ``--interrupt`` and brief
+    are ``run``-subparser arguments, appended after ``run <slug>`` in that
+    order and only when truthy — the exact tail ``spawn.run_detached``
+    builds (spawn.py:65-69).
     """
     flags = ["--debug"] if debug else []
-    return cli_argv("-C", workspace, *flags, "run", slug)
+    argv = cli_argv("-C", workspace, *flags, "run", slug)
+    if interrupt:
+        argv.append("--interrupt")
+    if brief:
+        argv.append(brief)
+    return argv
 
 
 def _detach_kwargs() -> dict:
@@ -535,6 +551,13 @@ class Daemon:
             swept = db.sweep_orphans(conn)
         if swept["removed"] or swept["killed"]:
             _logger.info("orphan sweep workspace=%s %s", workspace, swept)
+        # Requests before any gate: a request is the owner's explicit word
+        # naming its slug, so it is not gated by busy, quiescence, or the
+        # lane picker (2-plan §c) — a steer --interrupt restart must reach a
+        # live holder, and a generation must start regardless of what else
+        # is in flight. Spawn failures are swallowed and logged per item, so
+        # one bad request neither blocks the rest nor the check-in itself.
+        self._consume_requests(workspace)
         tasks_dir = Path(workspace) / ".backseat" / "tasks"
         newest = _newest_mtime(tasks_dir)
 
@@ -582,6 +605,49 @@ class Daemon:
         _logger.info("run workspace=%s slug=%s", workspace, slug)
         self._spawn(workspace, slug)
         self._arm(checkin_job(workspace), now + AFTER_SPAWN_S, self._checkin(workspace))
+
+    def _consume_requests(self, workspace: str) -> None:
+        """Take this workspace's pending requests and spawn each as our own child.
+
+        Consume-once (2-plan §c): ``db.consume_requests`` selects and deletes
+        before anything is spawned, so a request is taken exactly once and a
+        spawn that then fails is logged — never retried. The per-item
+        ``try`` keeps one failed spawn from blocking the remaining requests,
+        and nothing here re-raises: a request-spawn failure must not fail the
+        check-in that consumed it.
+        """
+        with db.open_db() as conn:
+            requests = db.consume_requests(conn, workspace)
+        for req in requests:
+            try:
+                if req["kind"] == "run":
+                    self._spawn(
+                        workspace,
+                        req["slug"],
+                        brief=req["brief"],
+                        interrupt=bool(req["interrupt"]),
+                    )
+                else:  # generate
+                    staging = (
+                        Path(workspace) / ".backseat" / "tasks" / req["staging_name"]
+                    )
+                    manifest = manager.read_manifest(staging)
+                    if manifest is None or not manifest.get("source_key"):
+                        _logger.warning(
+                            "request dropped: staging %s has no source_key",
+                            req["staging_name"],
+                        )
+                        continue
+                    generate_task_detached_cli(
+                        workspace,
+                        manifest["source_key"],
+                        req["staging_name"],
+                        staging / "generate.log",
+                    )
+            except Exception:
+                _logger.exception(
+                    "request spawn failed workspace=%s kind=%s", workspace, req["kind"]
+                )
 
     def _pid_exited(self, workspace: str):
         """A watched process finished: check this workspace in again now (goal:37)."""
@@ -756,25 +822,46 @@ class Daemon:
         ``changed`` goes unread — the watch covers exactly one file, and the
         registration-write that bumps the workspaces version is precisely the
         edit this exists to catch.
+
+        A request row is the other edit this exists to catch (2-plan §c):
+        workspace check-ins holding pending requests re-arm at now, so an
+        enqueued restart or generation is consumed at once instead of
+        waiting out the workspace's next scheduled check-in. The gate is the
+        pending set, so every other registry write — the sweep's deletes, a
+        spawned run's claim and provider records — leaves the documented
+        check-in cadence alone: a spawn's ``now + AFTER_SPAWN_S`` re-scan is
+        not overridden.
         """
         self._arm(DISCOVERY_JOB, self._sched.now(), self.discover)
+        with db.open_db() as conn:
+            pending = db.pending_request_workspaces(conn)
+        for workspace in list(self._workspaces):
+            if workspace in pending:
+                self._arm(
+                    checkin_job(workspace), self._sched.now(), self._checkin(workspace)
+                )
 
     # --- spawn -------------------------------------------------------------
 
-    def _spawn(self, workspace: str, slug: str) -> None:
-        """Background ``backseat-harness run <slug>``, appended to daemon.log (goal:45).
+    def _spawn(
+        self, workspace: str, slug: str, brief: str | None = None, interrupt: bool = False
+    ) -> None:
+        """Background ``backseat-harness run <slug> [--interrupt] [brief]``,
+        appended to the lane's daemon.log (goal:45).
 
         The child runs in the workspace (``-C`` defaults to cwd anyway, but
         spelled out so the argv reads as the command it is) with stdin closed:
-        a backgrounded lane gets no brief, and inheriting the daemon's stdin
-        would let an absent human block a run.
+        inheriting the daemon's stdin would let an absent human block a run.
+        The lane-picker path passes neither ``brief`` nor ``interrupt`` — a
+        backgrounded lane gets no brief; a consumed request restart may pass
+        both, since the request row is the owner's explicit word (2-plan §c).
         """
         log_path = Path(workspace) / ".backseat" / "tasks" / slug / "daemon.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log = log_path.open("ab")
         try:
             proc = subprocess.Popen(
-                _run_argv(workspace, slug, debug=self._debug),
+                _run_argv(workspace, slug, debug=self._debug, brief=brief, interrupt=interrupt),
                 cwd=str(workspace),
                 stdin=subprocess.DEVNULL,
                 stdout=log,
