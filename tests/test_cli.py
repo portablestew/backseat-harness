@@ -952,6 +952,45 @@ def test_steer_restart_without_a_daemon_detaches_with_a_warning(
         assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
 
 
+def test_steer_restart_a_live_daemon_cannot_adopt_falls_back_detached(
+    tmp_path, monkeypatch, capsys
+):
+    """B2: a live daemon adopts only registered workspaces (daemon._ingest
+    reads db.list_workspaces), so a workspace missing there must not get
+    ``daemon_owned: true`` for a row nothing would ever consume. steer takes
+    its not-daemon-owned fallback instead and leaves no request row behind."""
+    import backseat_harness.cli as cli
+
+    seen = {}
+
+    def fake_detached(workspace, slug, brief=None, **kwargs):
+        seen.update(workspace=workspace, slug=slug, brief=brief, **kwargs)
+        return spawn.DetachedRun(
+            pid=4242,
+            log_path=tmp_path / ".backseat" / "tasks" / "a" / "daemon.log",
+        )
+
+    monkeypatch.setattr(cli.spawn, "run_detached", fake_detached)
+    assert main(["-C", str(tmp_path), "init", "a", "Goal"]) == 0
+    with db.open_db() as conn:  # init registered the workspace; take that away
+        conn.execute("DELETE FROM workspaces")
+        db.claim_daemon(conn, 900, 9000.0)
+    _seat(monkeypatch, {900: 9000.0}, [])
+    capsys.readouterr()  # drop `init`'s output
+
+    rc = main(["-C", str(tmp_path), "--format", "json", "steer", "a", "brief"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload["detached"] is True
+    assert payload["daemon_owned"] is False
+    assert payload["pid"] == 4242
+    assert seen["brief"] == "brief"
+    assert "not daemon-owned" in captured.err
+    with db.open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
 def test_steer_refuses_an_unknown_slug_and_an_empty_brief(tmp_path, capsys):
     rc = main(["-C", str(tmp_path), "steer", "ghost", "hello"])
     assert rc == 2

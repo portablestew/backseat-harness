@@ -557,7 +557,19 @@ class Daemon:
         # live holder, and a generation must start regardless of what else
         # is in flight. Spawn failures are swallowed and logged per item, so
         # one bad request neither blocks the rest nor the check-in itself.
-        self._consume_requests(workspace)
+        if self._consume_requests(workspace):
+            # A request-spawned run is this check-in's work: its child has
+            # claimed nothing yet, so the busy and quiescence gates below
+            # cannot see it and the picker would hand the same lane out
+            # again, bare — dropping the owner's brief in the claim race.
+            # Take the picker branch's post-spawn guard (arm + stop); the
+            # requests themselves still ran ahead of every gate (2-plan §c).
+            self._arm(
+                checkin_job(workspace),
+                self._sched.now() + AFTER_SPAWN_S,
+                self._checkin(workspace),
+            )
+            return
         tasks_dir = Path(workspace) / ".backseat" / "tasks"
         newest = _newest_mtime(tasks_dir)
 
@@ -606,18 +618,22 @@ class Daemon:
         self._spawn(workspace, slug)
         self._arm(checkin_job(workspace), now + AFTER_SPAWN_S, self._checkin(workspace))
 
-    def _consume_requests(self, workspace: str) -> None:
+    def _consume_requests(self, workspace: str) -> bool:
         """Take this workspace's pending requests and spawn each as our own child.
 
         Consume-once (2-plan §c): ``db.consume_requests`` selects and deletes
-        before anything is spawned, so a request is taken exactly once and a
-        spawn that then fails is logged — never retried. The per-item
-        ``try`` keeps one failed spawn from blocking the remaining requests,
-        and nothing here re-raises: a request-spawn failure must not fail the
-        check-in that consumed it.
+        before anything is spawned, so a spawn that then fails is logged —
+        never retried. The per-item ``try`` keeps one failed spawn from
+        blocking the remaining requests, and nothing here re-raises: a
+        request-spawn failure must not fail the check-in that consumed it.
+        Returns whether a ``run`` request actually spawned, so the caller can
+        arm the same post-spawn guard the picker branch does: a just-spawned
+        child has claimed nothing yet, and the picker would otherwise hand
+        its lane out again in the same pass.
         """
         with db.open_db() as conn:
             requests = db.consume_requests(conn, workspace)
+        spawned_run = False
         for req in requests:
             try:
                 if req["kind"] == "run":
@@ -627,6 +643,7 @@ class Daemon:
                         brief=req["brief"],
                         interrupt=bool(req["interrupt"]),
                     )
+                    spawned_run = True
                 else:  # generate
                     staging = (
                         Path(workspace) / ".backseat" / "tasks" / req["staging_name"]
@@ -648,6 +665,7 @@ class Daemon:
                 _logger.exception(
                     "request spawn failed workspace=%s kind=%s", workspace, req["kind"]
                 )
+        return spawned_run
 
     def _pid_exited(self, workspace: str):
         """A watched process finished: check this workspace in again now (goal:37)."""

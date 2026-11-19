@@ -432,12 +432,14 @@ def enqueue_request(
 def consume_requests(conn: sqlite3.Connection, workspace: Path | str) -> list[dict]:
     """Take every pending request for ``workspace``, oldest first (2-plan §a).
 
-    Consume-once: the rows are selected and then deleted on this connection
-    before the list is returned, so a caller that then fails to act on a
-    taken request has lost it by design — the failure is the caller's to
-    log, and the request is never retried. Only the daemon consumes, from
-    its single-threaded pump, so select and delete cannot race a second
-    taker.
+    The rows are selected and then deleted on this connection before the
+    list is returned, so a caller that then fails to act on a taken request
+    has lost it by design — the failure is the caller's to log, and the
+    request is not re-queued. The select and the deletes are separate
+    autocommit statements, so a daemon that dies between them replays the
+    not-yet-deleted rows at its next check-in: consume-once per take,
+    at-least-once across that crash. Only the daemon consumes, from its
+    single-threaded pump, so select and delete cannot race a second taker.
     """
     rows = conn.execute(
         "SELECT id, kind, workspace, slug, brief, interrupt, staging_name "

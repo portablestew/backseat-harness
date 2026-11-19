@@ -688,6 +688,36 @@ def test_a_request_resumes_a_blocked_lane_the_picker_would_never_pick(
     assert daemon_mod._pick_lane(tasks) is None
 
 
+def test_a_request_spawn_guards_its_lane_against_the_picker(
+    workspace: Path, daemon: Daemon, spawns
+):
+    """B1: a consumed ``run`` request that spawns a picker-eligible lane must
+    not hand that same lane to the picker in the same check-in — the child
+    has claimed nothing yet, so the picker would spawn the lane again, bare,
+    and the loser of the claim race drops the owner's brief. The request
+    spawn takes the picker branch's post-spawn guard: arm now+AFTER_SPAWN_S
+    and stop, while the request itself still ran ahead of every gate."""
+    ws = _register(workspace)
+    tasks = workspace / ".backseat" / "tasks"
+    old = time.time() - 500
+    lane = _lane(tasks, "a", state={"slug": "a", "status": "continue"}, mtime=old)
+    (lane / "daemon.log").write_text("an earlier run\n", encoding="utf-8")
+    os.utime(lane / "daemon.log", (old, old))
+    assert daemon_mod._pick_lane(tasks) == "a"  # B1's precondition: picker-eligible
+
+    with db.open_db() as conn:
+        db.enqueue_request(conn, kind="run", workspace=ws, slug="a", brief="the brief")
+
+    daemon.check_in(ws)
+
+    assert len(spawns) == 1
+    argv, kwargs = spawns[0]  # the spawns fixture records (argv, kwargs) tuples
+    assert argv[-3:] == ["run", "a", "the brief"]
+    assert kwargs["cwd"] == ws
+    with db.open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
 # --- file watching (goal:54-62, 2-plan §4) --------------------------------------
 
 

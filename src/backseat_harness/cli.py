@@ -491,9 +491,11 @@ def _cmd_steer(args) -> int:
     the loop owns via read-modify-write -- unless ``--interrupt`` explicitly opts
     into stopping the holder. A not-live lane (or an interrupted one) restarts
     with the brief through ``run``'s whole machinery -- sweep, claim, journal,
-    loop: ``--foreground`` runs it here; otherwise a live daemon owns it via a
-    durable request row, and with no daemon it is spawned detached locally with
-    a not-daemon-owned warning.
+    loop: ``--foreground`` runs it here; otherwise a live daemon that has
+    registered this workspace owns it via a durable request row, and any
+    other state -- no daemon, or a daemon that cannot adopt this workspace,
+    which could never consume the row -- is spawned detached locally with a
+    not-daemon-owned warning.
     """
     config = load_config(args.workspace, args.slug)
     paths = config.task_paths(args.slug)
@@ -529,7 +531,16 @@ def _cmd_steer(args) -> int:
         run_args.prompt = None
         return _cmd_run(run_args)
 
+    daemon_owns = False
     if _daemon_live():
+        # A live daemon adopts only registered workspaces (daemon._ingest
+        # reads db.list_workspaces): enqueueing for an unregistered one
+        # would strand the row behind a daemon_owned: true no daemon will
+        # ever honor, so that state takes the detached fallback below.
+        with db.open_db() as conn:
+            registered = {Path(path).resolve() for path in db.list_workspaces(conn)}
+        daemon_owns = config.workspace_root.resolve() in registered
+    if daemon_owns:
         # Durable handoff: the row commits here, before anything is printed,
         # so closing this session cannot lose the restart (2-plan §b, DoD 3).
         # The daemon consumes it as its own work and spawns `run` itself.
@@ -552,8 +563,9 @@ def _cmd_steer(args) -> int:
         _emit(args, payload, f"Queued run for '{args.slug}' with the running daemon")
         return 0
 
-    # No live daemon: today's detached local spawn, which stays a descendant
-    # of this session's CLI and dies with its teardown -- warned, not silent.
+    # No live daemon -- or a live one that has not registered this workspace:
+    # today's detached local spawn, which stays a descendant of this session's
+    # CLI and dies with its teardown -- warned, not silent.
     launched = spawn.run_detached(
         config.workspace_root,
         args.slug,
