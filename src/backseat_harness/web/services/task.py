@@ -440,10 +440,11 @@ class TaskDetail:
     #: Per-step artifact entries for the evidence cell (D3, D14, review R12):
     #: step ID -> ordered ``{"text": stored_string, "href_path": str | None}``.
     #: ``href_path`` is the stored string quoted for a URL, set only when that
-    #: string is a workspace-relative path resolving to an existing file inside
-    #: the workspace. A rooted/absolute/UNC string is refused (C1, review F1),
-    #: so it stays plain text and no absolute href is produced. The template
-    #: adds the ``/ws/{ws_id}/files/`` prefix because ``ws_id`` is its to know.
+    #: string is a workspace-relative path resolving to an existing file or
+    #: directory inside the workspace (directories gain a trailing slash). A
+    #: rooted/absolute/UNC string is refused (C1, review F1), so it stays plain
+    #: text and no absolute href is produced. The template adds the
+    #: ``/ws/{ws_id}/files/`` prefix because ``ws_id`` is its to know.
     step_artifacts: dict[str, list[dict]]
     #: Owner remarks recorded by ``steer`` in the lane's append-only
     #: ``owner-remarks.jsonl`` -- a separate channel from the checklist's own
@@ -507,19 +508,28 @@ def _artifact_href(ws_path: Path, task_dir: Path, text: str) -> str | None:
     relative to the task lane, so the ``docs/2-plan.md`` an operator writes in
     the lane links to ``.backseat/tasks/<slug>/docs/2-plan.md``. Both roots use
     C1's containment, and the emitted href is always the workspace-relative
-    path the file route serves. Anything that resolves to no existing file -- a
-    missing path, an outside or rooted path, a non-path string -- stays plain
-    text with no marker.
+    path the file route serves. Files and directories both link (the route
+    renders a directory as a default listing); a directory href gains a
+    trailing slash, matching the listing's own links. Anything that resolves
+    to no existing file or directory -- a missing path, an outside or rooted
+    path, a non-path string -- stays plain text with no marker.
     """
     base = ws_path.resolve()
     for root in (base, task_dir):
         candidate = resolve_inside(root, text)
-        if candidate is None or not candidate.is_file():
+        if candidate is None:
             continue
         try:
-            return quote(candidate.relative_to(base).as_posix(), safe="/")
+            is_dir = candidate.is_dir()
+            if not is_dir and not candidate.is_file():
+                continue
+        except OSError:
+            continue
+        try:
+            href = quote(candidate.relative_to(base).as_posix(), safe="/")
         except ValueError:
             return None
+        return href + "/" if is_dir else href
     return None
 
 
@@ -529,8 +539,9 @@ def _step_artifacts(
     """Artifact entries for the task page's evidence cells (D3, D14, D12).
 
     Every stored string stays visible as ``text``; ``href_path`` is set only
-    when the string resolves to an existing file either workspace-relative or,
-    failing that, task-relative (see :func:`_artifact_href`).
+    when the string resolves to an existing file or directory either
+    workspace-relative or, failing that, task-relative (see
+    :func:`_artifact_href`).
     """
     result: dict[str, list[dict]] = {}
     for step_id, step in steps.items():

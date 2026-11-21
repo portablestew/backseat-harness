@@ -297,9 +297,10 @@
         <td>
           {{ step.get("evidence", "") }}
           {# D3/D14: every stored artifact stays visible as its own string; only
-             one that resolves to a file inside the workspace (workspace-
-             relative, else task-relative) becomes an href. Non-resolving
-             entries are plain text -- no marker, no omission.
+             one that resolves to a file or directory inside the workspace
+             (workspace-relative, else task-relative) becomes an href. A
+             directory href ends in "/" so it opens the default listing.
+             Non-resolving entries are plain text -- no marker, no omission.
              5.5: the field itself is guarded — a daemon holding pre-change
              modules serves this (reloaded-from-disk) template a task object
              without ``step_artifacts``, and None or a non-mapping from any

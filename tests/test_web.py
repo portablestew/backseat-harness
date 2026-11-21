@@ -5194,6 +5194,54 @@ def test_task_page_artifacts_link_task_relative_paths(workspace: Path):
     )
 
 
+def test_task_page_artifacts_link_directories(workspace: Path):
+    """A directory artifact links to the file route's default listing, with a
+    trailing slash; a lane-relative directory resolves the same way a
+    lane-relative file does."""
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "dir-lane"
+    (lane / "docs").mkdir(parents=True)
+    (lane / "docs" / "review.md").write_text("# review\n", encoding="utf-8")
+    (lane / "goal.md").write_text("directory artifacts\n", encoding="utf-8")
+    (workspace / "reports").mkdir()
+    (workspace / "reports" / "summary.md").write_text("ok\n", encoding="utf-8")
+    (lane / "checklist.json").write_text(
+        json.dumps(
+            {
+                "steps": {
+                    "1-dir": {
+                        "title": "Dirs",
+                        "status": "done",
+                        "evidence": "linked",
+                        "artifacts": ["reports", "docs"],
+                    }
+                },
+                "remarks": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}/tasks/dir-lane")
+        assert page.status_code == 200, page.text
+        # Both directory hrefs are listings the route really serves.
+        assert client.get(f"/ws/{ws_id}/files/reports/").status_code == 200
+        assert (
+            client.get(
+                f"/ws/{ws_id}/files/.backseat/tasks/dir-lane/docs/"
+            ).status_code
+            == 200
+        )
+
+    row = _task_row_containing(page.text, "1-dir")
+    assert f'<a href="/ws/{ws_id}/files/reports/">reports</a>' in row
+    assert (
+        '<a href="/ws/'
+        f'{ws_id}/files/.backseat/tasks/dir-lane/docs/">docs</a>'
+    ) in row
+
+
 def test_artifact_markup_renders_as_its_literal_stored_string(workspace: Path):
     """DoD 4 [D12/D16], review F3: a stored artifact containing HTML/script
     text stays the literal stored string -- escaped and visible, never markup,
