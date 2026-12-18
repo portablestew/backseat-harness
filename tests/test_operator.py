@@ -238,13 +238,16 @@ def test_first_plan_call_with_template_steps_gets_the_new_task_wording():
     assert "Write the guard" in prompt
     for phrase in (
         "building on those steps instead of replacing them",
-        "fill in or retitle a step",
+        "fill in or rewrite a step",
         "change its status",
-        "cancel one that does not fit this goal with the reason in its notes",
         "add steps around them",
         "A step cannot be removed.",
     ):
         assert phrase in flat, phrase
+    # The task section only. The response-format schema after it lists the
+    # `cancelled` status in every plan prompt, which is how cancelling stays possible.
+    task_section = prompt.split("## Your task: plan", 1)[1].split("## Response format", 1)[0]
+    assert "cancel" not in task_section
     assert "Re-assess" not in prompt
     assert "(re)starting" not in prompt
     assert "the checklist is empty" not in prompt
