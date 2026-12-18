@@ -630,6 +630,37 @@ def test_a_generate_request_is_consumed_and_spawned_for_its_staging(
         assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize(
+    "key", ["file:/abs/dir/x.md", "file:C:\\x\\y.md"], ids=["posix", "windows"]
+)
+def test_a_generate_request_for_a_file_source_passes_its_key_through(
+    workspace: Path, daemon: Daemon, monkeypatch, key
+):
+    """1d: the consumer hands the manifest's ``file:`` key to the launcher exactly
+    as stored. The path names no real file, so a consumer that opened or
+    resolved it would change the key or drop the request."""
+    ws = _register(workspace)
+    tasks = workspace / ".backseat" / "tasks"
+    staging = manager.new_staging(tasks, key, str(workspace), snapshot="the document\n")
+    calls: list[tuple] = []
+
+    def fake_detached_cli(ws_arg, source_key, staging_name, log_path):
+        calls.append((ws_arg, source_key, staging_name, log_path))
+        return 4242
+
+    monkeypatch.setattr(daemon_mod, "generate_task_detached_cli", fake_detached_cli)
+    with db.open_db() as conn:
+        db.enqueue_request(
+            conn, kind="generate", workspace=ws, staging_name=staging.name
+        )
+
+    daemon.check_in(ws)
+
+    assert calls == [(ws, key, staging.name, staging / "generate.log")]
+    with db.open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
 def test_a_spawn_failure_is_logged_and_the_request_is_never_retried(
     workspace: Path, daemon: Daemon, monkeypatch, caplog
 ):

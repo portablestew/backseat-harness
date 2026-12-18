@@ -26,6 +26,7 @@ import pytest
 
 from backseat_harness import db, manager, marker, spawn
 from backseat_harness.cli import main
+from backseat_harness.operator import load_persona
 
 PLAN_UUID = "12345678-1234-1234-1234-123456789abc"
 TASK_RELPATH = ".backseat/tasks/demo"
@@ -43,9 +44,28 @@ marker.write_text(str(rc), encoding="utf-8")
 time.sleep(120)
 """
 
+#: A session that detaches a generation from a goals file, then changes the
+#: file under it: once ``main`` has returned, the original is overwritten and
+#: then deleted, and only after that is the rc recorded. ``argv[2]`` is the file.
+_GOALS_SESSION_SCRIPT = r"""
+import sys, time
+from pathlib import Path
+from backseat_harness.cli import main
+
+marker = Path(sys.argv[1])
+original = Path(sys.argv[2])
+rc = main(sys.argv[3:])
+original.write_text("EDITED_AFTER_DETACH_9137\n", encoding="utf-8")
+original.unlink()
+marker.write_text(str(rc), encoding="utf-8")
+time.sleep(120)
+"""
+
 #: A stub provider: record the call, drain the prompt, hold the turn open, then
 #: emit one opencode-shaped event. ``E2E_STUB_SLEEP`` controls how long the
 #: spawned harness/generation stays alive; ``E2E_STUB_MARKER`` proves it ran.
+#: ``E2E_STUB_PROMPT_FILE``, when set, receives the prompt bytes the stub read
+#: from stdin; unset, the stub behaves exactly as without it.
 _PROVIDER_STUB = r"""
 import os, sys, time
 from pathlib import Path
@@ -53,7 +73,9 @@ from pathlib import Path
 marker = Path(os.environ["E2E_STUB_MARKER"])
 with marker.open("a", encoding="utf-8") as fh:
     fh.write(f"call pid={os.getpid()} argv={sys.argv[1:]}\n")
-sys.stdin.buffer.read()
+prompt = sys.stdin.buffer.read()
+if os.environ.get("E2E_STUB_PROMPT_FILE"):
+    Path(os.environ["E2E_STUB_PROMPT_FILE"]).write_bytes(prompt)
 time.sleep(float(os.environ.get("E2E_STUB_SLEEP", "5")))
 print('{"sessionID":"stub-ses-e2e","type":"text","part":{"id":"1","text":"STUB_PROVIDER_RAN"}}')
 """
@@ -216,10 +238,15 @@ def _start_daemon(ws: Path, env: dict, log_path: Path) -> subprocess.Popen:
 
 
 def _start_session(
-    ws: Path, argv: list[str], marker_path: Path, env: dict, log_path: Path
+    ws: Path,
+    argv: list[str],
+    marker_path: Path,
+    env: dict,
+    log_path: Path,
+    script_text: str = _SESSION_SCRIPT,
 ) -> subprocess.Popen:
     script = ws / ".backseat" / "session_child.py"
-    script.write_text(_SESSION_SCRIPT, encoding="utf-8")
+    script.write_text(script_text, encoding="utf-8")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     out = log_path.open("wb")
     try:
@@ -506,6 +533,162 @@ def test_generate_task_detach_survives_the_plan_session_tree(tmp_path: Path, fak
             f"gen_pid={gen_pid} daemon_pid={daemon_pid} "
             f"ancestors={gen_ancestors}; "
             f"generate.log={len(log_text)} bytes"
+        )
+    finally:
+        _stop_daemon(daemon)
+        if gen_pid:
+            try:
+                spawn.kill_pid_tree(gen_pid)
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+        if session is not None and session.poll() is None:
+            _tree_kill(session.pid)
+            session.wait(timeout=15)
+
+
+@pytest.mark.slow
+def test_goals_file_detach_survives_the_session_tree_and_reads_its_snapshot(
+    tmp_path: Path, fake_home: Path
+):
+    """1d: ``generate-task --goals-file PATH --detach`` from a session that then
+    edits and deletes PATH and is tree-killed. The daemon-owned generation
+    leaves ``queued`` and reads the staging snapshot, never the original: the
+    prompt it sends names ``goals-source.md``, carries the document persona,
+    and holds none of the later text; the run does not park as
+    ``source document unavailable``.
+    """
+    ws = tmp_path / "ws_goals"
+    (ws / ".backseat" / "tasks").mkdir(parents=True)
+    original_bytes = b"# Goals\r\nSNAPSHOT_TEXT_4471: build the demo.\r\n"
+    doc = tmp_path / "outside" / "requirements.md"
+    doc.parent.mkdir()
+    doc.write_bytes(original_bytes)
+    stub_bin = fake_home / "stub_bin"
+    stub_calls = tmp_path / "provider_calls.log"
+    prompt_file = tmp_path / "provider_prompt.txt"
+    _write_provider_stub(stub_bin)
+    env = _env(fake_home, stub_bin, stub_calls, sleep_s=5)
+    env["E2E_STUB_PROMPT_FILE"] = str(prompt_file)
+
+    assert main(["-C", str(ws), "register-workspace", str(ws)]) == 0
+
+    daemon_log = fake_home / ".backseat" / "daemon.log"
+    daemon_out = fake_home / ".backseat" / "daemon_stdout.log"
+    daemon = _start_daemon(ws, env, daemon_out)
+    gen_pid: int | None = None
+    session: subprocess.Popen | None = None
+    try:
+        daemon_pid = _wait_for_adoption(ws, daemon_log, daemon_out)
+
+        # --- detach from a child session that then changes the file ---
+        rc_file = tmp_path / "generate.rc"
+        session = _start_session(
+            ws,
+            [
+                str(doc),
+                "-C",
+                str(ws),
+                "generate-task",
+                "--goals-file",
+                str(doc),
+                "--detach",
+            ],
+            rc_file,
+            env,
+            tmp_path / "session_goals.out",
+            script_text=_GOALS_SESSION_SCRIPT,
+        )
+        rc = _wait(
+            lambda: rc_file.read_text(encoding="utf-8") if rc_file.exists() else None,
+            timeout=60,
+            what="the goals-file session's exit code",
+        )
+        assert rc == "0", (
+            f"goals-file session failed rc={rc}\n--- session output ---\n"
+            f"{_tail(tmp_path / 'session_goals.out')}\n--- daemon stdout ---\n"
+            f"{_tail(daemon_out)}"
+        )
+        assert not doc.exists(), "the original should be gone before the child reads"
+
+        stagings = sorted((ws / ".backseat" / "tasks").glob(f"{manager.STAGING_PREFIX}*"))
+        assert len(stagings) == 1, f"expected one staging dir, got {stagings}"
+        staging = stagings[0]
+        snapshot = staging / manager.GOALS_SNAPSHOT
+        assert snapshot.read_bytes() == original_bytes
+
+        _tree_kill(session.pid)
+        session.wait(timeout=15)
+        assert session.poll() is not None
+
+        # --- the daemon-owned generation leaves ``queued`` and is live ---
+        def progressed() -> dict | None:
+            data = manager.read_manifest(staging)
+            if data is not None and data.get("status") != "queued":
+                return data
+            return None
+
+        manifest = _wait(
+            progressed, timeout=60, what="the staging manifest leaving 'queued'"
+        )
+        assert manifest["source_key"] == "file:" + str(doc.resolve())
+        assert manifest["status"] == "running", (
+            f"generation left queued as {manifest['status']!r}; "
+            f"daemon.log:\n{_tail(daemon_log, 20000)}"
+        )
+        gen_pid = manifest.get("pid")
+        assert gen_pid, f"generation manifest has no pid: {manifest}"
+        assert db.pid_live(gen_pid, manifest.get("pid_start")), manifest
+        gen_ancestors = _parents(gen_pid)
+        assert daemon_pid in gen_ancestors, gen_ancestors
+        assert session.pid not in gen_ancestors
+        assert _requests() == [], f"request row not consumed: {_requests()}"
+
+        # --- the manager's prompt was built from the snapshot ---
+        _wait(
+            lambda: prompt_file.exists() and prompt_file.stat().st_size > 0,
+            timeout=60,
+            what="the stub provider to record the manager prompt",
+        )
+        prompt = prompt_file.read_text(encoding="utf-8")
+        assert prompt_file.stat().st_mtime_ns >= rc_file.stat().st_mtime_ns, (
+            "the prompt predates the edit and delete; the test proves nothing"
+        )
+        assert str(snapshot) in prompt, prompt[:3000]
+        assert "EDITED_AFTER_DETACH_9137" not in prompt
+        assert "SNAPSHOT_TEXT_4471" not in prompt  # handed over by path, never inlined
+        assert str(doc) not in prompt  # the original is never named to the manager
+        document_persona = load_persona(manager.persona_file(manifest["source_key"]))
+        assert document_persona in prompt
+        assert load_persona(manager.persona_file("opencode:ses")) not in prompt
+
+        # --- the generation then completes under the daemon (a park) ---
+        log_path = staging / "generate.log"
+        _wait(
+            lambda: log_path.exists() and log_path.stat().st_size > 0,
+            timeout=60,
+            what="generate.log to grow after the kill",
+        )
+
+        def parked() -> dict | None:
+            data = manager.read_manifest(staging)
+            if data is not None and data.get("status") == "failed":
+                return data
+            return None
+
+        final = _wait(parked, timeout=60, what="the generation to park")
+        assert "source document unavailable" not in final["reason"], final
+        assert "no parsable envelope" in final["reason"], final
+        assert snapshot.read_bytes() == original_bytes
+        assert not doc.exists()
+        log_text = log_path.read_text(encoding="utf-8", errors="ignore")
+        assert "Generation parked" in log_text, log_text[-2000:]
+
+        print(
+            "EVIDENCE goals-file handoff: "
+            f"session_pid={session.pid} killed; original deleted; "
+            f"staging={staging.name} status queued->running->{final['status']}; "
+            f"gen_pid={gen_pid} daemon_pid={daemon_pid}; "
+            f"prompt={len(prompt)} chars names {snapshot.name}"
         )
     finally:
         _stop_daemon(daemon)

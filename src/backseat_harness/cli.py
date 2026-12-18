@@ -280,13 +280,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
     gen = sub.add_parser(
         "generate-task",
-        help="draft a task's goal.md from a finished chat, then promote it to tasks/",
+        help="draft a task's goal.md from a finished chat or a requirements "
+        "document, then promote it to tasks/",
     )
     gen.add_argument(
         "source_key",
         nargs="?",
         default=None,
-        help="chat to distil, as provider:conversation_id (or --plan UUID)",
+        help="chat to distil, as provider:conversation_id (or --plan UUID, or "
+        "--goals-file PATH)",
     )
     gen.add_argument(
         "--plan",
@@ -295,6 +297,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="a plan session's uuid instead of SOURCE_KEY: resolved to that "
         "session's provider:conversation_id through the session history (the "
         "uuid the ✨ Plan seed's generate-task invocation carries)",
+    )
+    gen.add_argument(
+        "--goals-file",
+        default=None,
+        metavar="PATH",
+        help="a requirements document instead of SOURCE_KEY: the file is copied into "
+        "the staging dir when the generation starts, and the manager reads that copy, "
+        "so later edits to PATH do not reach it. PATH may be anywhere",
     )
     gen.add_argument(
         "--staging",
@@ -1526,12 +1536,17 @@ def _cmd_setup_caddy(args) -> int:
 def _cmd_generate_task(args) -> int:
     """Draft a task's goal.md from a finished chat, then promote it to ``tasks/<slug>/``.
 
-    The source is exactly one of ``SOURCE_KEY`` or ``--plan <uuid>``: the plan
+    The source is exactly one of ``SOURCE_KEY``, ``--plan <uuid>`` or
+    ``--goals-file PATH``: the plan
     uuid resolves through the session history
     (``chat_search.resolve_plan_source_key``) to the plan session's stored
     key -- the same uuid the ✨ Plan seed's invocation carries, so
     ``generate-task --plan <uuid> --detach`` behaves like clicking ✨ Task on
-    that session. Exit 0 when promoted (or, under ``--detach``, as soon as
+    that session. A goals file is read once, here, and snapshotted into the new
+    staging dir under the key ``file:<resolved path>``; every later step -- the
+    detached child, the daemon's spawn -- re-enters with that key and
+    ``--staging`` and reads only the snapshot. A typed ``file:`` key is accepted
+    only in that re-entry shape. Exit 0 when promoted (or, under ``--detach``, as soon as
     the child is spawned), 1 when parked (the reason is in the payload and in
     the staging manifest, and the staging dir is kept), 2 for bad arguments.
     An unregistered workspace is refused, not registered here: registering a
@@ -1548,17 +1563,39 @@ def _cmd_generate_task(args) -> int:
     runs the generation path below unchanged and records its own pid.
     """
     config = load_config(args.workspace)
-    if args.source_key and args.plan:
-        return _generate_refused(args, "give SOURCE_KEY or --plan, not both")
-    if args.plan:
+    given = [bool(args.source_key), bool(args.plan), args.goals_file is not None]
+    if sum(given) > 1:
+        return _generate_refused(
+            args, "give exactly one of SOURCE_KEY, --plan UUID or --goals-file PATH"
+        )
+    if not any(given):
+        return _generate_refused(
+            args, "give one of SOURCE_KEY, --plan UUID or --goals-file PATH"
+        )
+    document: manager.GoalsDocument | None = None
+    if args.goals_file is not None:
+        if args.staging is not None:
+            return _generate_refused(
+                args, "--goals-file starts a new generation; drop --staging"
+            )
+        try:
+            document = manager.read_goals_file(args.goals_file)
+        except manager.GoalsFileError as exc:
+            return _generate_refused(args, str(exc))
+        source_key = document.key
+    elif args.plan:
         resolved = resolve_plan_source_key(args.plan)
         if resolved is None:
             return _generate_refused(args, f"no session for plan UUID {args.plan}")
         source_key = resolved
-    elif args.source_key:
-        source_key = args.source_key
     else:
-        return _generate_refused(args, "give SOURCE_KEY or --plan UUID")
+        source_key = args.source_key
+    if document is None and manager.is_file_source(source_key) and args.staging is None:
+        return _generate_refused(
+            args,
+            "a file: source key needs --staging; start from a document with "
+            "--goals-file PATH",
+        )
     if args.detach and args.staging is not None:
         return _generate_refused(args, "--detach creates its own staging dir; drop --staging")
     provider, _, conversation_id = source_key.partition(":")
@@ -1575,7 +1612,12 @@ def _cmd_generate_task(args) -> int:
             return _generate_refused(
                 args, f"a generation for {source_key} is already running"
             )
-        staging = manager.new_staging(config.tasks_dir, source_key, str(config.workspace_root))
+        staging = manager.new_staging(
+            config.tasks_dir,
+            source_key,
+            str(config.workspace_root),
+            snapshot=document.text if document else None,
+        )
         if _daemon_live():
             # Durable handoff, staged first: the queued manifest (with its
             # source_key) is already on disk above, and the request row
@@ -1617,7 +1659,12 @@ def _cmd_generate_task(args) -> int:
         )
         return 0
     if args.staging is None:
-        staging = manager.new_staging(config.tasks_dir, source_key, str(config.workspace_root))
+        staging = manager.new_staging(
+            config.tasks_dir,
+            source_key,
+            str(config.workspace_root),
+            snapshot=document.text if document else None,
+        )
     else:
         staging = config.tasks_dir / args.staging
         if (
@@ -1626,6 +1673,15 @@ def _cmd_generate_task(args) -> int:
             or manager.read_manifest(staging) is None
         ):
             return _generate_refused(args, f"{args.staging!r} is not a staging dir under tasks/")
+        if manager.is_file_source(source_key):
+            # The child trusts the snapshot in this dir, so the dir must have been
+            # made for this very document; the key is never opened as a path.
+            recorded = (manager.read_manifest(staging) or {}).get("source_key")
+            if recorded != source_key:
+                return _generate_refused(
+                    args,
+                    f"staging dir {staging.name} was created for {recorded}, not {source_key}",
+                )
     # The child is the sole writer of its pid after spawn , so the record
     # names the process that does the work, not the route that launched it.
     manifest = manager.read_manifest(staging) or {}
@@ -1633,7 +1689,10 @@ def _cmd_generate_task(args) -> int:
     manager.write_manifest(staging, manifest)
 
     invoker = _make_oneshot_invoker(
-        config, config.manager_profile(), load_persona("manager_persona.md"), role="manager"
+        config,
+        config.manager_profile(),
+        load_persona(manager.persona_file(source_key)),
+        role="manager",
     )
     result = manager.run_generation(config, staging, source_key, invoker)
     slug: str | None = None

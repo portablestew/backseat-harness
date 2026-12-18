@@ -353,7 +353,9 @@ def list_generating(workspace: Path | str) -> list[dict]:
     """Generation staging dirs to show above the task lanes, newest first.
 
     Each dict has ``name`` (the ``_gen-*`` dir), ``status`` and ``badge`` (from
-    :data:`GENERATION_BADGES`), ``reason``, ``source_key``, and ``created_at``.
+    :data:`GENERATION_BADGES`), ``reason``, ``source_key``, ``source_kind``
+    (``"file"`` for a goals document, else ``"chat"``), ``source_path`` (the
+    document's path for a file source, else empty), and ``created_at``.
     A staging dir has no task page, so these are plain rows, not links. A dir
     with no readable manifest, or one :func:`manager.generation_state` leaves
     out, is skipped.
@@ -374,7 +376,9 @@ def list_generating(workspace: Path | str) -> list[dict]:
             reason = INTERRUPTED_REASON
         created = manifest.get("created_at")
         source_key = str(manifest.get("source_key") or "")
-        provider, _, conversation_id = source_key.partition(":")
+        is_file = manager.is_file_source(source_key)
+        # A goals-file key has no chat to link: the row shows its path instead.
+        provider, _, conversation_id = ("" if is_file else source_key).partition(":")
         rows.append(
             {
                 "name": staging.name,
@@ -382,6 +386,8 @@ def list_generating(workspace: Path | str) -> list[dict]:
                 "badge": GENERATION_BADGES[status],
                 "reason": reason,
                 "source_key": source_key,
+                "source_kind": "file" if is_file else "chat",
+                "source_path": manager.file_source_label(source_key) if is_file else "",
                 "provider": provider,
                 "conversation_id": conversation_id,
                 # The manager call's stored session, written as soon as the

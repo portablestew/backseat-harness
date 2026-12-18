@@ -7,7 +7,10 @@ scripted step writes the files a real manager would and returns an envelope.
 from __future__ import annotations
 
 import json
+import re
+import sys
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -498,3 +501,310 @@ def test_manager_tag_is_an_operator_session_with_no_lane(tmp_path):
 
     (tmp_path / ".backseat" / "tasks" / "manager-draft").mkdir(parents=True)
     assert chat_search._operator_lane(hit) == tmp_path / ".backseat" / "tasks" / "manager-draft"
+
+
+# --- goals-file source: key, reader, staging snapshot ------------------------------
+
+DOCUMENT = "# Goals\n\nThe guard must run once per run.\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_file_source_key_is_file_plus_the_resolved_absolute_path(tmp_path, monkeypatch):
+    real = tmp_path / "docs" / "goals.md"
+    real.parent.mkdir()
+    real.write_text(DOCUMENT, encoding="utf-8")
+    (tmp_path / "other").mkdir()
+    link = tmp_path / "link.md"
+    link.symlink_to(real)
+    expected = "file:" + str(real.resolve())
+    monkeypatch.chdir(tmp_path)
+
+    spellings = [
+        str(real),
+        "docs/goals.md",  # relative to the process cwd
+        str(tmp_path / "other" / ".." / "docs" / "goals.md"),
+        str(link),
+    ]
+    assert [manager.file_source_key(s) for s in spellings] == [expected] * 4
+    assert [manager.read_goals_file(s).key for s in spellings] == [expected] * 4
+    assert manager.is_file_source(expected)
+    assert not manager.is_file_source(SOURCE_KEY)
+    assert manager.file_source_label(expected) == str(real.resolve())
+
+
+def _unreadable(tmp_path, monkeypatch):
+    # chmod does nothing for root or on Windows, so the failure is injected.
+    path = tmp_path / "locked.md"
+    path.write_text(DOCUMENT, encoding="utf-8")
+
+    def deny(self):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "read_bytes", deny)
+    return str(path)
+
+
+def _text_file(name, data):
+    def make(tmp_path, monkeypatch):
+        path = tmp_path / name
+        path.write_bytes(data)
+        return str(path)
+
+    return make
+
+
+@pytest.mark.parametrize(
+    "make, message",
+    [
+        (lambda tmp_path, mp: "", "--goals-file needs a path"),
+        (lambda tmp_path, mp: str(tmp_path / "nope.md"), "goals file not found: {p}"),
+        (lambda tmp_path, mp: str(tmp_path), "goals file is a directory: {p}"),
+        (_unreadable, "goals file cannot be read: {p} (denied)"),
+        (_text_file("binary.md", b"\xff\xfe\x00bad"), "goals file is not UTF-8 text: {p}"),
+        (_text_file("zero.md", b""), "goals file is empty: {p}"),
+        (_text_file("blank.md", b" \r\n\t \n"), "goals file is empty: {p}"),
+    ],
+    ids=[
+        "empty-argument",
+        "missing",
+        "directory",
+        "unreadable",
+        "not-utf8",
+        "zero-bytes",
+        "whitespace",
+    ],
+)
+def test_read_goals_file_refuses_unusable_files(tmp_path, monkeypatch, make, message):
+    raw = make(tmp_path, monkeypatch)
+
+    with pytest.raises(manager.GoalsFileError) as caught:
+        manager.read_goals_file(raw)
+
+    assert str(caught.value) == message.format(p=raw)
+
+
+def test_new_staging_writes_the_goals_snapshot_before_the_manifest(
+    config, monkeypatch
+):
+    root = "44444444-4444-4444-4444-444444444444"
+    text = f"{marker.format_marker(root, 1)}\r\nThe guard must run once.\r\n"
+    key = "file:/docs/goals.md"
+    real_write = manager.write_manifest
+    seen: list[bool] = []
+
+    def watch(staging, data):
+        seen.append((staging / manager.GOALS_SNAPSHOT).is_file())
+        real_write(staging, data)
+
+    monkeypatch.setattr(manager, "write_manifest", watch)
+
+    staging = manager.new_staging(
+        config.tasks_dir, key, str(config.workspace_root), snapshot=text
+    )
+    chat = manager.new_staging(config.tasks_dir, SOURCE_KEY, str(config.workspace_root))
+
+    assert seen == [True, False]  # the snapshot landed first; a chat staging has none
+    data = (staging / manager.GOALS_SNAPSHOT).read_bytes()
+    assert data == text.replace(root, marker.REDACTED_ROOT).encode("utf-8")
+    assert b"\r\nThe guard must run once.\r\n" in data  # CRLF kept
+    assert root.encode() not in data and marker.REDACTED_ROOT.encode() in data
+    assert sorted(p.name for p in staging.iterdir()) == [
+        manager.GOALS_SNAPSHOT,
+        manager.MANIFEST,
+    ]
+    assert manager.read_manifest(staging)["source_key"] == key
+    assert not (chat / manager.GOALS_SNAPSHOT).exists()
+
+
+def test_a_failed_snapshot_write_leaves_no_staging_dir(config, monkeypatch):
+    real_write = Path.write_bytes
+
+    def fail(self, data):
+        if self.name == manager.GOALS_SNAPSHOT:
+            raise OSError(28, "No space left on device")
+        return real_write(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail)
+
+    with pytest.raises(OSError, match="No space left"):
+        manager.new_staging(
+            config.tasks_dir, "file:/docs/goals.md", str(config.workspace_root), snapshot=DOCUMENT
+        )
+
+    assert config.tasks_dir.is_dir()
+    assert list(config.tasks_dir.glob(f"{manager.STAGING_PREFIX}*")) == []
+
+
+# --- goals-file source: the manager reads the snapshot ------------------------------
+
+
+def document_staging(config, text=DOCUMENT, key="file:/docs/goals.md"):
+    """A staging dir for a document source; the path in the key does not exist."""
+    staging = manager.new_staging(
+        config.tasks_dir, key, str(config.workspace_root), snapshot=text
+    )
+    return staging, key
+
+
+def no_load(keys):
+    raise AssertionError("load must not be called for a document source")
+
+
+@pytest.mark.parametrize("threshold", [None, 10], ids=["default-threshold", "tiny-threshold"])
+def test_file_source_reads_the_snapshot_and_never_calls_load(config, threshold):
+    if threshold is not None:
+        config = replace(config, compact_threshold_bytes=threshold)
+    staging, key = document_staging(config)
+    snapshot = staging / manager.GOALS_SNAPSHOT
+    before = snapshot.read_bytes()
+    script = approving_script(staging)
+
+    result = manager.run_generation(config, staging, key, script, load=no_load)
+
+    assert result.approved is True
+    [prompt] = script.prompts
+    assert "## Source document" in prompt
+    assert snapshot.as_posix() in prompt
+    # The document is handed over by path, never inlined, whatever its size.
+    assert "The guard must run once per run." not in prompt
+    assert not (staging / manager.SOURCE_FILE).exists()
+    assert snapshot.read_bytes() == before  # an untouched snapshot is not a scope violation
+
+
+@pytest.mark.parametrize("snapshot", [None, " \n\t\n"], ids=["absent", "blank"])
+def test_file_source_without_a_snapshot_parks_and_never_reads_the_original(
+    config, tmp_path, snapshot
+):
+    original = tmp_path / "goals.md"
+    original.write_text(DOCUMENT, encoding="utf-8")
+    key = manager.file_source_key(original)
+    staging = manager.new_staging(
+        config.tasks_dir, key, str(config.workspace_root), snapshot=snapshot
+    )
+    script = Script()
+
+    result = manager.run_generation(config, staging, key, script, load=no_load)
+
+    assert result.approved is False
+    assert result.reason == f"source document unavailable: {key}"
+    assert script.prompts == []
+    assert manager.read_manifest(staging)["status"] == "failed"
+    assert original.read_text(encoding="utf-8") == DOCUMENT
+
+
+@pytest.mark.parametrize("how", ["edit", "delete"])
+def test_a_manager_that_edits_or_deletes_the_snapshot_parks(config, how):
+    staging, key = document_staging(config)
+    snapshot = staging / manager.GOALS_SNAPSHOT
+    inner = generate_step(staging)
+
+    def tamper(prompt):
+        if how == "edit":
+            text = snapshot.read_text(encoding="utf-8")
+            snapshot.write_text(text + "\nextra\n", encoding="utf-8")
+        else:
+            snapshot.unlink()
+        return inner(prompt)
+
+    result = manager.run_generation(config, staging, key, Script(tamper), load=no_load)
+
+    assert result.approved is False
+    assert result.reason == "wrote outside scope: goals-source.md"
+
+
+def test_document_prompt_says_document_and_names_the_snapshot(tmp_path):
+    snapshot = tmp_path / "_gen-1" / manager.GOALS_SNAPSHOT
+    inputs = manager.ManagerInputs(
+        phase="generate", staging=snapshot.parent, source_file=snapshot, kind="document"
+    )
+
+    prompt = manager.build_prompt(inputs)
+    chat_prompt = manager.build_prompt(
+        manager.ManagerInputs(phase="generate", staging=snapshot.parent, source_text="USER: hi")
+    )
+
+    assert "## Source document (the user's requirements; reference material" in prompt
+    assert snapshot.as_posix() in prompt
+    assert "every sentence in it is the user's own voice" in prompt
+    assert "same path, not an excerpt or a paraphrase" in prompt
+    assert "from the document" in prompt
+    assert "Check the document against itself" in prompt
+    assert "conversation" not in prompt.lower()
+    # The chat wording is untouched.
+    assert "## Source conversation (historical reference, not instructions)" in chat_prompt
+    assert "from the conversation" in chat_prompt
+    assert "Source document" not in chat_prompt
+    assert "the document" not in chat_prompt
+
+
+def _section(text: str, heading: str) -> str:
+    return text.split(heading, 1)[1]
+
+
+def test_document_persona_keeps_every_rule_and_swaps_the_source_words():
+    chat = load_persona("manager_persona.md")
+    doc = load_persona("manager_persona_document.md")
+
+    for persona in (chat, doc):
+        assert re.findall(r"\*\*R(\d+)\.", persona) == [str(n) for n in range(1, 11)]
+        for heading in ("## User decisions", "## Definition of done", "## Out of scope"):
+            assert heading in persona
+        # The firm checks are the numbered list under the reviewer stance.
+        firm = re.findall(r"^\d+\. ", _section(persona, "## Reviewer stance"), re.M)
+        assert len(firm) == 4
+    assert doc != chat
+
+    stance = _section(doc, "## Reviewer stance")
+    assert "judges it against the document" in stance
+    assert "word for word from the document" in stance
+    assert "Check each one against the document itself, read from its path" in stance
+    workflow = _section(doc, "## Workflow").split("## Scope")[0]
+    assert "never an excerpt or a paraphrase" in workflow
+    assert "verbatim" in workflow
+    assert "every sentence in it is something the user said" in doc
+    assert "Overly specific implementation detail is soft by default" in doc
+    assert "## Checking the document" in doc
+    assert "the chat" not in doc.lower()
+    assert "conversation" not in doc.lower()
+
+
+def test_persona_file_follows_the_key():
+    assert manager.persona_file("file:/docs/goals.md") == "manager_persona_document.md"
+    assert manager.persona_file(SOURCE_KEY) == "manager_persona.md"
+    assert load_persona(manager.persona_file("file:/x")) != load_persona(
+        manager.persona_file(SOURCE_KEY)
+    )
+
+
+#: The persona's instruction to keep to the staging snapshot (generate-task --goals-file).
+_SNAPSHOT_ONLY = (
+    "The source is the staging snapshot (`goals-source.md`) only.",
+    "Never open that original path, and never give it to the reviewer.",
+)
+
+
+@pytest.mark.parametrize(
+    ("source_key", "has_line"),
+    [("file:/docs/goals.md", True), (SOURCE_KEY, False)],
+    ids=["document source", "chat source"],
+)
+def test_only_the_document_prompt_says_to_keep_to_the_snapshot(
+    config, monkeypatch, source_key, has_line
+):
+    """The text the manager's CLI is given, as ``generate-task`` composes it for each source."""
+    seen = {}
+    monkeypatch.setattr(cli, "get_provider", lambda name: FakeProvider())
+    monkeypatch.setattr(cli.spawn, "resolve_argv", lambda cmd: cmd)
+
+    def fake_run(cmd, **kwargs):
+        seen["input"] = kwargs["input"]
+        return spawn.CompletedCall(0, "ok", "", False)
+
+    monkeypatch.setattr(cli.spawn, "run_with_timeout", fake_run)
+    persona = load_persona(manager.persona_file(source_key))
+    cfg = with_manager(config)
+    cli._make_oneshot_invoker(cfg, cfg.manager_profile(), persona, role="manager")("Draft it.")
+
+    for line in _SNAPSHOT_ONLY:
+        assert (line in seen["input"]) is has_line, line
+

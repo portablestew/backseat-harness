@@ -472,6 +472,47 @@ def test_generate_task_detached_cli_spawns_the_generation_with_log_stdio(
         assert kwargs["start_new_session"] is True
 
 
+@pytest.mark.parametrize(
+    "key",
+    ["file:/abs/dir/x.md", "file:C:\\x\\y.md", "file:/abs/my dir/needs doc.md"],
+    ids=["posix", "windows", "space"],
+)
+def test_generate_task_detached_cli_passes_a_file_key_through_untouched(
+    monkeypatch, tmp_path, key
+):
+    """1d: the launcher never opens, resolves or rewrites a ``file:`` key.
+
+    None of these paths exists, so a launcher that resolved or opened the key
+    would change it or fail.
+    """
+    seen: dict[str, object] = {}
+
+    def fake_popen(cmd, **kwargs):
+        seen["cmd"] = list(cmd)
+        return type("_Proc", (), {"pid": 4242})()
+
+    monkeypatch.setattr(spawn.subprocess, "Popen", fake_popen)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    log_path = tmp_path / "_gen-x" / "generate.log"
+    log_path.parent.mkdir()
+
+    spawn.generate_task_detached_cli(workspace, key, "_gen-x", log_path)
+
+    assert seen["cmd"] == [
+        sys.executable,
+        "-m",
+        "backseat_harness.cli",
+        "-C",
+        str(workspace.resolve()),
+        "generate-task",
+        key,
+        "--staging",
+        "_gen-x",
+    ]
+    assert seen["cmd"][-3:] == [key, "--staging", "_gen-x"]
+
+
 def test_generate_task_detached_cli_appends_to_an_existing_log(monkeypatch, tmp_path):
     def fake_popen(cmd, **kwargs):
         kwargs["stdout"].write(b"child output\n")

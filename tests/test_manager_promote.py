@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -433,3 +434,71 @@ def test_generate_task_cli_refuses_bad_input_and_writes_nothing(
     assert rc == 2
     assert message in payload["error"]
     assert not list((ws / ".backseat" / "tasks").glob("_gen-*"))
+
+
+# --- the staging child for a goals-file source ----------------------------------------
+
+FIRST_TEXT = "# Goals\n\nThe token guard must run once per run.\n"
+
+
+def test_the_staging_child_refuses_a_file_key_that_is_not_its_manifests(
+    registered, fake_cli_manager, capsys
+):
+    tasks = registered / ".backseat" / "tasks"
+    staging = manager.new_staging(
+        tasks, "file:/docs/other.md", str(registered), snapshot=FIRST_TEXT
+    )
+    before = (staging / manager.MANIFEST).read_bytes()
+
+    rc, payload = run_cli(
+        capsys, "-C", str(registered), "generate-task", "file:/docs/goals.md",
+        "--staging", staging.name,
+    )
+
+    assert rc == 2
+    assert payload["error"] == (
+        f"staging dir {staging.name} was created for file:/docs/other.md, "
+        "not file:/docs/goals.md"
+    )
+    assert (staging / manager.MANIFEST).read_bytes() == before  # no pid written
+    assert (staging / manager.GOALS_SNAPSHOT).read_text(encoding="utf-8") == FIRST_TEXT
+
+
+@pytest.mark.parametrize("change", ["edited", "deleted"])
+def test_the_staging_child_reads_the_snapshot_after_the_original_changes(
+    registered, monkeypatch, capsys, tmp_path_factory, change
+):
+    """The shape every launcher ends in: ``generate-task <file: key> --staging <dir>``."""
+    original = tmp_path_factory.mktemp("docs") / "goals.md"
+    original.write_text(FIRST_TEXT, encoding="utf-8")
+    key = manager.file_source_key(original)
+    tasks = registered / ".backseat" / "tasks"
+    staging = manager.new_staging(tasks, key, str(registered), snapshot=FIRST_TEXT)
+    if change == "edited":
+        original.write_text("# Goals\n\nSomething else entirely.\n", encoding="utf-8")
+    else:
+        original.unlink()
+    seen: list[str] = []
+    personas: list[str] = []
+
+    def invoker_for(config, profile, persona, *, role="operator"):
+        personas.append(persona)
+        approve = approve_path(config.tasks_dir)
+
+        def invoke(prompt):
+            path = re.search(r"`([^`]*goals-source[.]md)`", prompt).group(1)
+            seen.append(Path(path).read_text(encoding="utf-8"))
+            return approve(prompt)
+
+        return invoke
+
+    monkeypatch.setattr(cli, "_make_oneshot_invoker", invoker_for)
+
+    rc, payload = run_cli(
+        capsys, "-C", str(registered), "generate-task", key, "--staging", staging.name
+    )
+
+    assert rc == 0 and payload["final_slug"] == "token-guard"
+    assert seen == [FIRST_TEXT]  # the text as it was when the staging dir was made
+    assert len(personas) == 1 and "(document source)" in personas[0]
+    assert not staging.exists()

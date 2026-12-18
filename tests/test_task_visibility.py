@@ -205,6 +205,61 @@ def test_generating_row_links_its_source_session_to_the_transcript(workspace, so
         assert "/chat/no-colon" not in html
 
 
+def test_a_chat_row_renders_exactly_the_markup_it_always_did(workspace):
+    """1a: a file source adds a branch; the chat row's cell is byte for byte the old one."""
+    make_staging(workspace, status="queued", created_at=time.time())
+    ws_id = _register(workspace)
+
+    html = _client().get(f"/ws/{ws_id}").text
+
+    assert (
+        "<td>From chat "
+        f'<a href="/chat/claude_code/visibility-test?ws={ws_id}">'
+        "<code>claude_code:visibility-test</code></a></td>"
+    ) in html
+    assert "From goals file" not in html
+
+
+def test_list_generating_reports_source_kind_and_path(workspace):
+    make_staging(workspace, status="queued", created_at=2.0, source_key="file:/abs/x.md")
+    make_staging(workspace, status="queued", created_at=1.0)
+    make_staging(workspace, status="queued", created_at=0.5, source_key="no-colon")
+
+    by_key = {row["source_key"]: row for row in task_service.list_generating(workspace)}
+
+    file_row = by_key["file:/abs/x.md"]
+    assert (file_row["source_kind"], file_row["source_path"]) == ("file", "/abs/x.md")
+    chat_row = by_key[SOURCE_KEY]
+    assert (chat_row["source_kind"], chat_row["source_path"]) == ("chat", "")
+    assert chat_row["provider"] == "claude_code"
+    assert chat_row["conversation_id"] == "visibility-test"
+    assert by_key["no-colon"]["source_kind"] == "chat"
+
+
+def test_generating_row_shows_a_file_source_as_a_path_not_a_chat_link(workspace):
+    make_staging(workspace, status="queued", created_at=time.time(), source_key="file:/abs/x.md")
+    ws_id = _register(workspace)
+
+    html = _client().get(f"/ws/{ws_id}").text
+
+    assert "From goals file <code>/abs/x.md</code>" in html
+    assert "/chat/file" not in html
+    assert "From chat" not in html
+    assert 'data-status="generating"' in html
+
+
+def test_a_file_source_path_is_html_escaped(workspace):
+    path = "/abs/a&b<script>x</script>.md"
+    make_staging(workspace, status="queued", created_at=time.time(), source_key=f"file:{path}")
+    ws_id = _register(workspace)
+
+    html = _client().get(f"/ws/{ws_id}").text
+
+    assert "From goals file <code>/abs/a&amp;b&lt;script&gt;x&lt;/script&gt;.md</code>" in html
+    assert "a&b" not in html
+    assert "<script>x" not in html
+
+
 def test_workspace_page_shows_failed_generation_reason(workspace):
     make_staging(workspace, status="failed", reason="review cap reached after 3 rounds")
     ws_id = _register(workspace)

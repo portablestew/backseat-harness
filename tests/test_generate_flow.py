@@ -9,13 +9,17 @@ operator prompt is allowed to contain.
 from __future__ import annotations
 
 import json
+import re
+import sys
 from pathlib import Path
 
+import pytest
 from conftest import FakeProvider
 
 from backseat_harness import cli, db, logs, manager, spawn
 from backseat_harness.config import load_config
 from backseat_harness.loop import run_task
+from backseat_harness.operator import load_persona
 from backseat_harness.providers.base import TurnResult
 from backseat_harness.web.services import task as task_service
 
@@ -299,31 +303,40 @@ def test_generate_task_plan_without_a_matching_session_is_refused(
     )
 
 
-def test_generate_task_source_is_exactly_one_of_source_key_or_plan(
-    workspace, monkeypatch, capsys
+def _gen_dirs(workspace: Path) -> list[Path]:
+    return sorted((workspace / ".backseat" / "tasks").glob(f"{manager.STAGING_PREFIX}*"))
+
+
+_ONE_OF = "give exactly one of SOURCE_KEY, --plan UUID or --goals-file PATH"
+_NONE = "give one of SOURCE_KEY, --plan UUID or --goals-file PATH"
+
+
+@pytest.mark.parametrize(
+    "tail, message",
+    [
+        ([SOURCE_KEY, "--plan", PLAN_UUID], _ONE_OF),
+        ([SOURCE_KEY, "--goals-file", "missing.md"], _ONE_OF),
+        (["--plan", PLAN_UUID, "--goals-file", "missing.md"], _ONE_OF),
+        ([SOURCE_KEY, "--plan", PLAN_UUID, "--goals-file", "missing.md"], _ONE_OF),
+        ([], _NONE),
+    ],
+    ids=["key-and-plan", "key-and-file", "plan-and-file", "all-three", "none"],
+)
+def test_generate_task_source_is_exactly_one_of_source_key_plan_or_goals_file(
+    workspace, monkeypatch, capsys, tail, message
 ):
     _register(workspace)
-    _patch_plan_source(monkeypatch, {PLAN_UUID: SOURCE_KEY})
+    asked = _patch_plan_source(monkeypatch, {PLAN_UUID: SOURCE_KEY})
 
-    rc = cli.main(
-        [
-            "--format", "json", "-C", str(workspace),
-            "generate-task", SOURCE_KEY, "--plan", PLAN_UUID,
-        ]
-    )
+    rc = cli.main(["--format", "json", "-C", str(workspace), "generate-task", *tail])
+
     assert rc == 2
     payload = json.loads(capsys.readouterr().out)
-    assert payload["error"] == "give SOURCE_KEY or --plan, not both"
-
-    rc = cli.main(["--format", "json", "-C", str(workspace), "generate-task"])
-    assert rc == 2
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["error"] == "give SOURCE_KEY or --plan UUID"
-
-    # Neither refusal got as far as creating a staging dir.
-    assert not list(
-        (workspace / ".backseat" / "tasks").glob(f"{manager.STAGING_PREFIX}*")
-    )
+    assert payload == {"status": "error", "error": message}
+    # The refusal comes before the plan is resolved, the file is read, or a
+    # staging dir is made.
+    assert asked == []
+    assert _gen_dirs(workspace) == []
 
 
 # --- --detach: the CLI-side detached parent -------------------------------------
@@ -539,3 +552,271 @@ def test_generate_task_detach_without_a_daemon_spawns_with_a_warning(
     assert "not daemon-owned" in captured.err
     with db.open_db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
+# --- --goals-file: a requirements document as the source ----------------------------
+
+DOCUMENT_TEXT = "# Goals\n\nThe token guard must run once per run.\n"
+
+
+@pytest.fixture
+def docs(tmp_path_factory) -> Path:
+    """A directory outside the workspace, where goals files live."""
+    return tmp_path_factory.mktemp("docs")
+
+
+def _goals_file(docs: Path, text: str = DOCUMENT_TEXT, name: str = "goals.md") -> Path:
+    path = docs / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _document_manager_call(workspace: Path, seen: list[tuple[Path, str]]):
+    """A manager that reads the snapshot named in its prompt, then approves."""
+
+    def step(prompt):
+        match = re.search(r"`([^`]*goals-source[.]md)`", prompt)
+        assert match, "the prompt must name the snapshot"
+        snapshot = Path(match.group(1))
+        seen.append((snapshot, snapshot.read_text(encoding="utf-8")))
+        return _manager_call(workspace)(prompt)
+
+    return step
+
+
+def _main(workspace: Path, *argv: str) -> int:
+    return cli.main(["--format", "json", "-C", str(workspace), "generate-task", *argv])
+
+
+_REFUSALS = [
+    ("empty-argument", lambda d: "", "--goals-file needs a path"),
+    ("missing", lambda d: str(d / "nope.md"), "goals file not found: {p}"),
+    ("directory", lambda d: str(d), "goals file is a directory: {p}"),
+    (
+        "not-utf8",
+        lambda d: _bytes(d, "bin.md", b"\xff\xfe\x00bad"),
+        "goals file is not UTF-8 text: {p}",
+    ),
+    ("zero-bytes", lambda d: _bytes(d, "zero.md", b""), "goals file is empty: {p}"),
+    ("whitespace", lambda d: _bytes(d, "blank.md", b" \r\n\t \n"), "goals file is empty: {p}"),
+]
+
+
+def _bytes(docs: Path, name: str, data: bytes) -> str:
+    path = docs / name
+    path.write_bytes(data)
+    return str(path)
+
+
+@pytest.mark.parametrize("detach", [False, True], ids=["foreground", "detach"])
+@pytest.mark.parametrize(
+    "make, message", [r[1:] for r in _REFUSALS], ids=[r[0] for r in _REFUSALS]
+)
+def test_goals_file_refusals_create_no_staging_dir(
+    workspace, monkeypatch, capsys, docs, make, message, detach
+):
+    _register(workspace)
+    raw = make(docs)
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("a refused goals file must not spawn anything")
+
+    monkeypatch.setattr(spawn, "generate_task_detached_cli", _boom)
+
+    rc = _main(workspace, "--goals-file", raw, *(["--detach"] if detach else []))
+
+    assert rc == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "error",
+        "error": message.format(p=raw),
+    }
+    assert _gen_dirs(workspace) == []
+    with db.open_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
+def test_goals_file_with_staging_is_refused(workspace, capsys, docs):
+    _register(workspace)
+    goals = _goals_file(docs)
+    staging = manager.new_staging(
+        workspace / ".backseat" / "tasks", SOURCE_KEY, str(workspace)
+    )
+    before = (staging / manager.MANIFEST).read_bytes()
+
+    rc = _main(workspace, "--goals-file", str(goals), "--staging", staging.name)
+
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "--goals-file starts a new generation; drop --staging"
+    assert _gen_dirs(workspace) == [staging]
+    assert (staging / manager.MANIFEST).read_bytes() == before
+
+
+@pytest.mark.parametrize("detach", [False, True], ids=["foreground", "detach"])
+def test_a_typed_file_key_needs_staging(workspace, monkeypatch, capsys, detach):
+    _register(workspace)
+    monkeypatch.setattr(
+        spawn, "generate_task_detached_cli", lambda *a: pytest.fail("must not spawn")
+    )
+
+    rc = _main(workspace, "file:/docs/goals.md", *(["--detach"] if detach else []))
+
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == (
+        "a file: source key needs --staging; start from a document with --goals-file PATH"
+    )
+    assert _gen_dirs(workspace) == []
+
+
+def test_goals_file_outside_the_workspace_is_accepted_and_promotes_a_lane(
+    workspace, monkeypatch, capsys, docs
+):
+    _register(workspace)
+    goals = _goals_file(docs)
+    assert workspace not in goals.parents
+    original = (goals.read_bytes(), goals.stat().st_mtime_ns)
+    seen: list[tuple[Path, str]] = []
+    _scripted(monkeypatch, workspace, _document_manager_call(workspace, seen))
+
+    rc = _main(workspace, "--goals-file", str(goals))
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload["status"] == "promoted"
+    [(snapshot, text)] = seen
+    assert snapshot.name == manager.GOALS_SNAPSHOT and text == DOCUMENT_TEXT
+    lane = workspace / ".backseat" / "tasks" / payload["final_slug"]
+    # No copy of the document is kept, as for a chat source.
+    assert sorted(p.name for p in lane.iterdir()) == ["goal.md", "manager.json"]
+    provenance = json.loads((lane / "manager.json").read_text(encoding="utf-8"))
+    assert provenance["source_key"] == "file:" + str(goals.resolve())
+    assert _gen_dirs(workspace) == []
+    assert (goals.read_bytes(), goals.stat().st_mtime_ns) == original
+
+
+@pytest.mark.parametrize("kind", ["goals-file", "chat"])
+def test_goals_file_run_uses_the_document_persona(
+    workspace, monkeypatch, capsys, docs, kind
+):
+    _register(workspace)
+    seen: list[tuple[Path, str]] = []
+    if kind == "goals-file":
+        call = _document_manager_call(workspace, seen)
+    else:
+        call = _manager_call(workspace)
+    _scripted(monkeypatch, workspace, call)
+    personas: list[str] = []
+    scripted = cli._make_oneshot_invoker
+
+    def recording(config, profile, persona, **kwargs):
+        personas.append(persona)
+        return scripted(config, profile, persona, **kwargs)
+
+    monkeypatch.setattr(cli, "_make_oneshot_invoker", recording)
+    tail = ["--goals-file", str(_goals_file(docs))] if kind == "goals-file" else [SOURCE_KEY]
+
+    assert _main(workspace, *tail) == 0
+
+    expected = "manager_persona_document.md" if kind == "goals-file" else "manager_persona.md"
+    assert personas == [load_persona(expected)]
+
+
+def _spawn_recorder(monkeypatch) -> list[dict]:
+    spawns: list[dict] = []
+
+    def fake_detached(ws, source_key, staging_name, log_path):
+        spawns.append({"source_key": source_key, "staging_name": staging_name})
+        return 4242
+
+    monkeypatch.setattr(spawn, "generate_task_detached_cli", fake_detached)
+    return spawns
+
+
+def test_goals_file_detach_snapshots_before_the_parent_returns(
+    workspace, monkeypatch, capsys, docs
+):
+    _register(workspace)
+    goals = _goals_file(docs)
+    spawns = _spawn_recorder(monkeypatch)
+    key = "file:" + str(goals.resolve())
+
+    rc = _main(workspace, "--goals-file", str(goals), "--detach")
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload["status"] == "started"
+    staging = Path(payload["staging"])
+    assert spawns == [{"source_key": key, "staging_name": staging.name}]
+    manifest = manager.read_manifest(staging)
+    assert (manifest["status"], manifest["source_key"]) == ("queued", key)
+    snapshot = staging / manager.GOALS_SNAPSHOT
+    assert snapshot.read_text(encoding="utf-8") == DOCUMENT_TEXT
+    # The child is not running yet. An edit now, or the file vanishing, cannot
+    # reach what it will read.
+    goals.write_text("rewritten after detach", encoding="utf-8")
+    assert snapshot.read_text(encoding="utf-8") == DOCUMENT_TEXT
+    goals.unlink()
+    assert snapshot.read_text(encoding="utf-8") == DOCUMENT_TEXT
+
+
+def test_goals_file_detach_with_a_live_daemon_enqueues_and_snapshots(
+    workspace, monkeypatch, capsys, docs
+):
+    _register(workspace)
+    goals = _goals_file(docs)
+    with db.open_db() as conn:
+        db.claim_daemon(conn, 900, 9000.0)
+    monkeypatch.setattr(db, "_process", lambda pid: _GuardProc())
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("a daemon-owned detach must not spawn locally")
+
+    monkeypatch.setattr(spawn, "generate_task_detached_cli", _boom)
+
+    rc = _main(workspace, "--goals-file", str(goals), "--detach")
+
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload["daemon_owned"] is True
+    staging = Path(payload["staging"])
+    assert manager.read_manifest(staging)["source_key"] == "file:" + str(goals.resolve())
+    assert (staging / manager.GOALS_SNAPSHOT).read_text(encoding="utf-8") == DOCUMENT_TEXT
+    with db.open_db() as conn:
+        (row,) = [dict(r) for r in conn.execute("SELECT kind, staging_name FROM requests")]
+    assert row == {"kind": "generate", "staging_name": staging.name}
+
+
+def test_goals_file_detach_refuses_a_second_generation_from_the_same_file(
+    workspace, monkeypatch, capsys, docs
+):
+    _register(workspace)
+    goals = _goals_file(docs)
+    other = _goals_file(docs, name="other.md")
+    spellings = [str(goals), str(docs / "sub" / ".." / "goals.md")]
+    if sys.platform != "win32":
+        link = docs / "link.md"
+        link.symlink_to(goals)
+        spellings.append(str(link))
+    (docs / "sub").mkdir()
+    _spawn_recorder(monkeypatch)
+
+    assert _main(workspace, "--goals-file", str(goals), "--detach") == 0
+    capsys.readouterr()
+    [first] = _gen_dirs(workspace)
+
+    for spelling in spellings:
+        rc = _main(workspace, "--goals-file", spelling, "--detach")
+        assert rc == 2, spelling
+        error = json.loads(capsys.readouterr().out)["error"]
+        assert error == f"a generation for file:{goals.resolve()} is already running"
+    assert _gen_dirs(workspace) == [first]  # every refusal created nothing
+
+    # A different file is a different source.
+    assert _main(workspace, "--goals-file", str(other), "--detach") == 0
+    capsys.readouterr()
+    assert len(_gen_dirs(workspace)) == 2
+
+    # A parked generation no longer blocks its file.
+    data = manager.read_manifest(first)
+    data.update(status="failed", reason="parked")
+    manager.write_manifest(first, data)
+    assert _main(workspace, "--goals-file", str(goals), "--detach") == 0
+    assert len(_gen_dirs(workspace)) == 3

@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from backseat_harness import db, history, manager
 from backseat_harness.web.main import create_app
+from backseat_harness.web.services import task as task_service
 
 PORT = 8080
 KEY = "opencode:ses_gen"
@@ -217,6 +218,48 @@ def test_valid_post_spawns_a_detached_generate_task_and_redirects(workspace, cha
     else:
         assert kwargs["start_new_session"] is True
     assert child.waited is False
+
+
+@pytest.mark.parametrize(
+    "key", ["file:/abs/dir/x.md", "file:C:\\x\\y.md"], ids=["posix", "windows"]
+)
+def test_the_web_launcher_passes_a_file_key_through_untouched(
+    workspace, spawned, key
+):
+    """1d: ``generate_task_detached`` never opens, resolves or rewrites a ``file:`` key."""
+    ws_arg = str(workspace.resolve())
+
+    task_service.generate_task_detached(workspace, key, "_gen-x")
+
+    assert len(spawned) == 1
+    cmd, kwargs, child = spawned[0]
+    assert cmd == [
+        sys.executable,
+        "-m",
+        "backseat_harness.cli",
+        "-C",
+        ws_arg,
+        "generate-task",
+        key,
+        "--staging",
+        "_gen-x",
+    ]
+    assert kwargs["cwd"] == ws_arg
+    assert child.waited is False
+
+
+def test_the_web_route_refuses_a_file_provider(workspace, chat, spawned):
+    """The Generate Task route cannot originate a file source: ``file`` is not a
+    history provider, so it is refused before anything is staged or spawned."""
+    ws_id = _register(workspace)
+
+    with _client() as client:
+        resp = _post(client, "file", "x", ws=ws_id, confirmed="yes")
+
+    assert resp.status_code == 404
+    assert resp.text == "Unknown provider: file"
+    assert _gen_dirs(workspace) == []
+    assert spawned == []
 
 
 def test_the_staging_dir_is_queued_before_the_child_starts(workspace, chat, spawned):
