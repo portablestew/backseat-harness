@@ -72,7 +72,7 @@ def test_loop_overwrites_single_transcript_across_turns(config, task, stub_histo
     stub_history["transcript"] = "## USER\ngo\n\n## ASSISTANT\nturn output"
 
     verdicts = iter([
-        '{"verdict":"continue","next_prompt":"again"}',
+        '{"verdict":"continue","next":{"prompt":"again"}}',
         '{"verdict":"done"}',
     ])
 
@@ -140,13 +140,13 @@ def test_plan_phase_on_resume_names_the_transcript(config, task, stub_history):
     slug, paths = task
     storage.save_binding(
         paths,
-        Binding(
+        Binding.root_only(
             root_uuid="root-1",
             provider="fake",
             generations=[Generation(n=1, native_id="ses_old")],
         ),
     )
-    storage.save_state(paths, TaskState(slug=slug, iteration=1, generation=1))
+    storage.save_state(paths, TaskState(slug=slug, iteration=1))
     stub_history["transcript"] = (
         "## USER\n<meta>START SESSION root-1 #1</meta>\ngo\n\n"
         "## ASSISTANT\nTOOL_RESULT\n> FULL UNTRUNCATED OUTPUT"

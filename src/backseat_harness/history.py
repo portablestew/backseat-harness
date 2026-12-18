@@ -383,6 +383,39 @@ def _id_from_key(key: str) -> str:
     return conversation_id or key
 
 
+#: Chat-mother-forker providers that list a session under its CLI id minus a
+#: prefix. kiro-cli 3.x reports and resumes ``sess_<uuid>`` (the session
+#: directory's name), and ``kiro_ide_v2`` lists the same session as ``<uuid>``
+#: (``providers/kiro_ide_v2.py:106``). Every other provider lists a session
+#: under the id its CLI reports.
+_STORE_ID_PREFIX = {"kiro_ide_v2": "sess_"}
+
+
+def store_id(history_provider: str, native_id: str) -> str:
+    """The id chat-mother-forker lists a session under, for a CLI's native id.
+
+    A binding holds the id the CLI reported, and a search hit or a
+    ``/chat/<provider>/<id>`` URL holds the store's. They are the same string
+    for every provider but kiro: this is the one place that maps the first to
+    the second, and an id already in the store's form comes back unchanged.
+    """
+    prefix = _STORE_ID_PREFIX.get(history_provider)
+    if prefix and native_id.startswith(prefix) and len(native_id) > len(prefix):
+        return native_id[len(prefix) :]
+    return native_id
+
+
+def normalize_key(key: str) -> str:
+    """A ``provider:id`` key with its id in the form the store lists it under.
+
+    A key that does not have the shape comes back unchanged.
+    """
+    provider, sep, native_id = key.partition(":")
+    if not sep or not provider or not native_id:
+        return key
+    return f"{provider}:{store_id(provider, native_id)}"
+
+
 def _scoped(history_provider: str) -> list:
     """Return just the one chat-mother-forker provider backing this CLI."""
     default_providers = _load("default_providers")

@@ -218,10 +218,21 @@ Target, bar, citation. Don't script commands, paste shell, or narrate the method
 that is the agent's work. For a step with many sub-parts, ask it to state its steps
 first, then execute the first; that gives you something cheap to redirect.
 
+The next turn runs where the last one ran. Set `cwd` in `next` to run it in
+another directory of the workspace; leave it out to stay put. Each cwd has its own
+session, so the first turn in a new cwd starts cold: write that prompt so the agent
+recovers state from disk and the checklist first, with paths as seen from that cwd.
+A session knows nothing of the others, so put what crosses cwds in the checklist
+remarks. Do not have the agent read `binding.json`: it holds every session's marker
+UUID, and a chat that quotes another session's UUID matches that session's history
+search.
+
 ## Resetting context
 
 Rare: only when the session's own history has become a liability — looping, or
-actively misleading — and you want to abandon the chat entirely.
+actively misleading — and you want to abandon the chat entirely. `reset_context`
+resets only the session of the cwd the next turn runs in; the other cwds keep
+theirs.
 
 The next turn starts cold, so its prompt must recover from disk first — `git status`,
 `git log`, the task directory, the handoff docs — then continue.

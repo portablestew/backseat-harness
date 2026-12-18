@@ -17,8 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from backseat_harness import marker
-from backseat_harness.providers import binary_for, on_path_providers
+from backseat_harness import history, marker
+from backseat_harness.providers import binary_for, get_provider, on_path_providers
 from backseat_harness.web.services import task as task_service
 from backseat_harness.web.services import workspace as workspace_service
 from backseat_harness.web.services.workspace import _workspace_dir_for
@@ -625,7 +625,7 @@ def _read_json(path: Path) -> object | None:
 def _lane_index(workspace: str) -> dict[str, Path]:
     """Map a task's identities to its lane, for one workspace.
 
-    ``binding.json`` is the authoritative source: it carries the lane's root
+    ``binding.json`` is the authoritative source: it carries each session's root
     UUID and every generation's native session id. The lane transcripts cannot
     serve here -- their markers are redacted to ``<task-root>`` on disk, so
     they never hold the real root UUID a chat's marker carries.
@@ -640,36 +640,86 @@ def _lane_index(workspace: str) -> dict[str, Path]:
         binding = _read_json(lane / "binding.json")
         if not isinstance(binding, dict):
             continue
-        root = binding.get("root_uuid")
-        if isinstance(root, str) and root:
-            index.setdefault(root, lane)
-        generations = binding.get("generations")
-        if isinstance(generations, list):
-            for gen in generations:
-                native = gen.get("native_id") if isinstance(gen, dict) else None
-                if isinstance(native, str) and native:
-                    index.setdefault(native, lane)
+        # A binding without a ``sessions`` map is in an older format: this
+        # version does not read it, so its lane stays out of the index.
+        sessions = binding.get("sessions")
+        if not isinstance(sessions, dict):
+            continue
+        for session in sessions.values():
+            if not isinstance(session, dict):
+                continue
+            root = session.get("root_uuid")
+            if isinstance(root, str) and root:
+                index.setdefault(root, lane)
+            generations = session.get("generations")
+            if isinstance(generations, list):
+                for gen in generations:
+                    native = gen.get("native_id") if isinstance(gen, dict) else None
+                    if isinstance(native, str) and native:
+                        provider = gen.get("provider") or session.get("provider")
+                        index.setdefault(_store_id(provider, native), lane)
     return index
 
 
+def _store_id(provider: object, native_id: str) -> str:
+    """``native_id`` in the form chat search lists the session under.
+
+    A search hit carries the store's id, which for kiro is not the id its CLI
+    reported (``history.store_id``). A provider that is not registered any more
+    leaves the id as it is.
+    """
+    try:
+        history_provider = get_provider(str(provider)).history_provider
+    except Exception:  # noqa: BLE001 - an unknown provider has no store form to map to
+        return native_id
+    return history.store_id(history_provider, native_id)
+
+
 def _task_lane(
-    result: SessionSearchResult, lane_index: dict[str, dict[str, Path]]
+    result: SessionSearchResult,
+    lane_index: dict[str, dict[str, Path]],
+    ws_index: WsIndex,
 ) -> Path | None:
     """The lane for a task hit, looked up in ``lane_index``.
 
-    The index is built once per workspace (keyed by its normalized path) from
+    A task's chats run in the session's own cwd, which for a package session is
+    a sub-directory of the workspace that holds the lane. So the lookup walks
+    from the chat's directory up through its ancestors and the first one whose
+    lane index knows the chat's marker UUID or native id wins: the deepest
+    claiming workspace, never a higher one that happens to know the same id.
+
+    The chat's own directory is always read (a lane can live there, as before).
+    An ancestor is read only when it is a registered workspace, so the walk
+    never opens ``.backseat/tasks`` under ``/``, a home directory, or any other
+    directory the user has not registered.
+
+    Each index is built once per workspace (keyed by its normalized path) from
     the lanes' ``binding.json`` -- small reads, where re-scanning transcripts
     per hit would re-read megabytes.
     """
     project = result.project
     if not project:
         return None
-    key = workspace_service._normalize(project)
-    index = lane_index.get(key)
-    if index is None:
-        index = _lane_index(project)
-        lane_index[key] = index
-    return index.get(result.marker_id) or index.get(result.native_id)
+    # Resolved once: the ancestors of a resolved path are resolved themselves, so
+    # their strings are already the normalized keys the indexes use.
+    start = Path(workspace_service._normalize(project))
+    for directory in (start, *start.parents):
+        key = str(directory)
+        if directory is not start and key not in ws_index:
+            continue
+        index = lane_index.get(key)
+        if index is None:
+            index = _lane_index(key)
+            lane_index[key] = index
+        lane = index.get(result.marker_id) or index.get(result.native_id)
+        if lane is not None:
+            return lane
+    return None
+
+
+def _lane_root(lane: Path) -> Path:
+    """The workspace root that holds ``lane`` (``<root>/.backseat/tasks/<slug>``)."""
+    return lane.parents[2]
 
 
 #: Registered-workspace lookup keyed by normalized path: ``(id, name, path)``.
@@ -711,10 +761,12 @@ def _task_row(
     ``lane`` is always present: ``homepage_search`` drops a marker hit whose
     lane cannot be resolved rather than passing it here. A lane in an
     unregistered workspace has no ``/ws/`` id, so its href falls back to the
-    chat link; the Workspace column reads the hit's project either way.
+    chat link; the Workspace column reads the lane's workspace either way.
     """
     provider = _extract_provider_from_key(result.key) or ""
-    entry = _ws_entry(result.project, ws_index)
+    # The lane's own workspace, not the chat's directory: a package-cwd session
+    # runs in a sub-directory of it, which is no registered workspace.
+    entry = _ws_entry(str(_lane_root(lane)), ws_index)
     ws_name, ws_path = (entry[1], entry[2]) if entry else ("", "")
     ws_id = entry[0] if entry else None
     info = task_service._lane_info(lane)
@@ -780,7 +832,7 @@ def homepage_search(query: str = "", limit: int = 20) -> list[HomepageResult]:
             # search results: never a task row, never an ordinary chat row.
             continue
         if result.classification == "backseat task":
-            lane = _task_lane(result, lane_index)
+            lane = _task_lane(result, lane_index, ws_index)
             if lane is None:
                 # A session carrying a real START SESSION marker is a managed
                 # task by definition, so it must never surface as an ordinary
@@ -789,7 +841,9 @@ def homepage_search(query: str = "", limit: int = 20) -> list[HomepageResult]:
                 # unrecoverable -- drop it, the same rule an operator hit with
                 # no lane already follows.
                 continue
-            key = (workspace_service._normalize(result.project), lane.name)
+            # Keyed by the lane's workspace: two sessions of one task run in
+            # different directories but share it, so they give one row.
+            key = (workspace_service._normalize(_lane_root(lane)), lane.name)
             if key in seen_tasks:
                 continue
             seen_tasks.add(key)
@@ -798,7 +852,7 @@ def homepage_search(query: str = "", limit: int = 20) -> list[HomepageResult]:
             lane = _operator_lane(result)
             if lane is None:
                 continue
-            key = (workspace_service._normalize(result.project), lane.name)
+            key = (workspace_service._normalize(_lane_root(lane)), lane.name)
             if key in seen_tasks:
                 continue
             seen_tasks.add(key)

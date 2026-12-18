@@ -21,6 +21,33 @@ def test_iteration_start_header():
     assert out.getvalue().strip() == "[iter 3 gen 2 review]"
 
 
+def test_the_header_names_a_non_root_cwd():
+    """The header names a package cwd, and is byte-for-byte today's for the root."""
+    named = io.StringIO()
+    progress.iteration_start(3, 2, "review", cwd="src/PkgA", stream=named)
+    assert named.getvalue() == "[iter 3 gen 2 review cwd src/PkgA]\n"
+    plan = io.StringIO()
+    progress.iteration_start(0, 1, "plan", cwd="src/PkgA", stream=plan)
+    assert plan.getvalue() == "[iter 0 gen 1 plan cwd src/PkgA]\n"
+
+    today = io.StringIO()
+    progress.iteration_start(3, 2, "review", stream=today)
+    for root in (".", None):
+        out = io.StringIO()
+        progress.iteration_start(3, 2, "review", cwd=root, stream=out)
+        assert out.getvalue() == today.getvalue() == "[iter 3 gen 2 review]\n"
+
+
+def test_next_cwd_line_has_its_own_prefix_and_is_silent_without_one():
+    out = io.StringIO()
+    progress.next_cwd("src/PkgA", stream=out)
+    assert out.getvalue() == "  cwd: src/PkgA\n"
+    silent = io.StringIO()
+    progress.next_cwd(None, stream=silent)
+    progress.next_cwd("", stream=silent)
+    assert silent.getvalue() == ""
+
+
 def test_note_and_prompt_have_distinct_prefixes():
     out = io.StringIO()
     progress.operator_note("looks fine", stream=out)

@@ -66,6 +66,114 @@ def _spec_logger(seen):
     return runner
 
 
+def test_single_directory_task_has_one_root_session(config, task):
+    slug, paths = task
+    specs: list[SpawnSpec] = []
+
+    def runner(provider, spec):
+        specs.append(spec)
+        return _managed_runner_ok(provider, spec)
+
+    verdicts = iter([
+        json.dumps({"verdict": "continue", "next": {"prompt": "step 2"}}),
+        json.dumps({"verdict": "done"}),
+    ])
+
+    run_task(
+        slug, config, FakeProvider(), runner, lambda prompt: next(verdicts),
+        first_prompt="step 1",
+    )
+
+    assert len(specs) == 2
+    binding = storage.load_binding(paths)
+    assert list(binding.sessions) == ["."]
+    assert binding.current_cwd == "."
+    root = binding.sessions["."].root_uuid
+    on_disk = json.loads(paths.binding.read_text(encoding="utf-8"))
+    assert on_disk["current"] == "."
+    assert list(on_disk["sessions"]) == ["."]
+    assert all(spec.cwd == config.workspace_root for spec in specs)
+    assert specs[0].resume_native_id is None
+    assert specs[0].prompt.startswith(marker_mod.format_marker(root, 1))
+    assert specs[1].resume_native_id == "sess-1"
+    assert "START SESSION" not in specs[1].prompt
+
+
+def test_last_iteration_is_the_lane_iteration_of_the_sessions_last_turn(config, task):
+    slug, paths = task
+    # A lane that already ran four turns: the session's mark is the lane's
+    # iteration (5, 6), not the count of turns this run has taken (1, 2).
+    storage.save_binding(
+        paths,
+        Binding.root_only("root-1", "fake", [Generation(n=1, native_id="ses_old")]),
+    )
+    storage.save_state(paths, TaskState(slug=slug, iteration=4))
+    verdicts = iter([
+        json.dumps({"verdict": "continue", "next": {"prompt": "step 2"}}),
+        json.dumps({"verdict": "done"}),
+    ])
+
+    run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, lambda prompt: next(verdicts),
+        first_prompt="step 1",
+    )
+
+    assert storage.load_state(paths, slug).iteration == 6
+    session = storage.load_binding(paths).sessions["."]
+    assert session.last_iteration == 6
+    on_disk = json.loads(paths.binding.read_text(encoding="utf-8"))
+    assert on_disk["sessions"]["."]["last_iteration"] == 6
+
+
+def test_a_flat_verdict_is_re_asked_like_any_bad_verdict(config, task):
+    slug, paths = task
+    flat = json.dumps({
+        "verdict": "continue",
+        "next_prompt": "step 2",
+        "checklist_update": {"steps": {"s1": {"title": "T", "status": "active"}}},
+    })
+    replies = iter([flat, json.dumps({"verdict": "done"})])
+    prompts: list[str] = []
+    seen: list[tuple[bytes, bool]] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        seen.append((paths.checklist.read_bytes(), paths.ledger.exists()))
+        return next(replies)
+
+    result = run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, operator_invoker,
+        first_prompt="step 1",
+    )
+
+    assert result.status is TaskStatus.COMPLETE
+    assert len(prompts) == 2  # one review, asked twice
+    # The re-ask is the same prompt plus the existing unreadable-reply complaint.
+    assert prompts[1].startswith(prompts[0] + "\n\n")
+    assert "contained no parsable verdict JSON" in prompts[1]
+    assert prompts[1].endswith("Output the JSON object only, no prose.")
+    # Nothing was persisted between the calls.
+    assert seen[0] == seen[1]
+    assert seen[1][1] is False
+
+    # Every reply flat: the budget runs out and the loop's own problem is logged.
+    from dataclasses import replace
+
+    paths.ledger.unlink()
+    prompts.clear()
+    bounded = replace(config, max_iterations=1)
+    run_task(
+        slug, bounded, FakeProvider(), _managed_runner_ok,
+        lambda prompt: prompts.append(prompt) or flat,
+        first_prompt="step 1",
+    )
+    assert len(prompts) == bounded.operator_retry_budget
+    (line,) = [json.loads(x) for x in paths.ledger.read_text(encoding="utf-8").splitlines()]
+    assert line["verdict"] == "problem"
+    assert "unparsable" in line["notes"]
+    assert line["next"] is None
+
+
 def test_loop_completes_on_done_verdict(config, task):
     slug, paths = task
     provider = FakeProvider()
@@ -73,7 +181,7 @@ def test_loop_completes_on_done_verdict(config, task):
     verdicts = iter([
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "step 2",
+            "next": {"prompt": "step 2"},
             "checklist_update": {"steps": {"s1": {"status": "active"}}},
         }),
         json.dumps({
@@ -101,10 +209,10 @@ def test_loop_completes_on_done_verdict(config, task):
     entries = list(storage.read_ledger(paths))
     assert len(entries) == 2
     # The ledger records the exact prompt the operator queued next.
-    assert entries[0].next_prompt == "step 2"
-    assert entries[1].next_prompt is None  # terminal 'done' queues nothing
+    assert entries[0].next.prompt == "step 2"
+    assert entries[1].next is None  # terminal 'done' queues nothing
     # Binding captured the native id.
-    assert storage.load_binding(paths).current.native_id == "sess-1"
+    assert storage.load_binding(paths).current_session.current.native_id == "sess-1"
 
 
 # --- Persistence order: the ledger lands last (load-bearing invariant) ---
@@ -189,7 +297,7 @@ def test_owner_brief_rides_every_call_of_the_run(config, task):
         prompts.append(prompt)
         calls["n"] += 1
         if calls["n"] == 1:
-            return '{"verdict":"continue","next_prompt":"go"}'
+            return '{"verdict":"continue","next":{"prompt":"go"}}'
         return '{"verdict":"done"}'
 
     run_task(
@@ -215,7 +323,7 @@ def test_the_question_rides_review_calls_beside_its_answer(config, task):
         prompts.append(prompt)
         calls["n"] += 1
         if calls["n"] == 1:
-            return '{"verdict":"continue","next_prompt":"go"}'
+            return '{"verdict":"continue","next":{"prompt":"go"}}'
         return '{"verdict":"done"}'
 
     run_task(
@@ -269,7 +377,7 @@ def test_plan_ledger_line_records_the_brief(config, task):
     def operator_invoker(prompt: str) -> str:
         calls["n"] += 1
         if calls["n"] == 1:
-            return '{"verdict":"continue","next_prompt":"go"}'
+            return '{"verdict":"continue","next":{"prompt":"go"}}'
         return '{"verdict":"done"}'
 
     run_task(
@@ -333,7 +441,7 @@ def test_loop_stops_at_max_iterations(config, task):
     provider = FakeProvider()
 
     def operator_invoker(prompt: str) -> str:
-        return '{"verdict":"continue","next_prompt":"again"}'
+        return '{"verdict":"continue","next":{"prompt":"again"}}'
 
     result = run_task(
         slug, config, provider, _managed_runner_ok, operator_invoker, first_prompt="go"
@@ -369,7 +477,7 @@ def test_max_iterations_is_a_run_budget_not_a_lane_total(config, task):
 
     def operator_invoker(prompt: str) -> str:
         prompts.append(prompt)
-        return '{"verdict":"continue","next_prompt":"again"}'
+        return '{"verdict":"continue","next":{"prompt":"again"}}'
 
     result = run_task(
         slug, config, FakeProvider(), runner, operator_invoker, first_prompt="go"
@@ -424,7 +532,7 @@ def _killed_then_resumed(
         )
 
     verdicts = iter([
-        '{"verdict":"continue","next_prompt":"step 2"}',
+        '{"verdict":"continue","next":{"prompt":"step 2"}}',
         '{"verdict":"done"}',
     ])
     run_task(slug, config, provider, runner, lambda p: next(verdicts), first_prompt="step 1")
@@ -450,7 +558,7 @@ def test_dead_native_id_is_dropped_and_next_turn_is_marked(config, task):
     assert "--session" not in provider.build_command(second)
     assert second.prompt.startswith("<meta>START SESSION")
     assert "step 2" in second.prompt
-    assert storage.load_binding(paths).current.native_id is None
+    assert storage.load_binding(paths).current_session.current.native_id is None
 
 
 def test_failed_turn_with_no_history_session_drops_its_id(config, task):
@@ -467,7 +575,7 @@ def test_failed_turn_with_no_history_session_drops_its_id(config, task):
 
     assert second.resume_native_id is None
     assert second.prompt.startswith("<meta>START SESSION")
-    assert storage.load_binding(paths).current.native_id is None
+    assert storage.load_binding(paths).current_session.current.native_id is None
 
 
 def test_successful_turn_with_no_history_session_keeps_its_id(config, task):
@@ -488,7 +596,7 @@ def test_successful_turn_with_no_history_session_keeps_its_id(config, task):
 
     assert second.resume_native_id == "dead-1"
     assert not second.prompt.startswith("<meta>START SESSION")
-    assert storage.load_binding(paths).current.native_id == "dead-1"
+    assert storage.load_binding(paths).current_session.current.native_id == "dead-1"
 
 
 def test_provider_without_the_capability_keeps_the_dead_id(config, task):
@@ -506,7 +614,7 @@ def test_provider_without_the_capability_keeps_the_dead_id(config, task):
     assert first.resume_native_id is None
     assert second.resume_native_id == "dead-1"
     assert not second.prompt.startswith("<meta>START SESSION")
-    assert storage.load_binding(paths).current.native_id == "dead-1"
+    assert storage.load_binding(paths).current_session.current.native_id == "dead-1"
 
 
 def test_provider_without_the_capability_keeps_the_id_after_a_success(config, task):
@@ -521,7 +629,7 @@ def test_provider_without_the_capability_keeps_the_id_after_a_success(config, ta
 
     assert second.resume_native_id == "dead-1"
     assert not second.prompt.startswith("<meta>START SESSION")
-    assert storage.load_binding(paths).current.native_id == "dead-1"
+    assert storage.load_binding(paths).current_session.current.native_id == "dead-1"
 
 
 def test_provider_without_the_capability_gets_no_marker_on_an_id_less_turn(config, task):
@@ -541,7 +649,7 @@ def test_provider_without_the_capability_gets_no_marker_on_an_id_less_turn(confi
     assert first.resume_native_id is None
     assert second.resume_native_id is None
     assert second.prompt == "step 2"
-    assert storage.load_binding(paths).current.native_id is None
+    assert storage.load_binding(paths).current_session.current.native_id is None
 
 
 def test_oversized_session_starts_a_new_generation(config, task, _history):
@@ -571,7 +679,7 @@ def test_oversized_session_starts_a_new_generation(config, task, _history):
         return _managed_runner_ok(prov, spec)
 
     verdicts = iter([
-        '{"verdict":"continue","next_prompt":"step 2"}',
+        '{"verdict":"continue","next":{"prompt":"step 2"}}',
         '{"verdict":"done"}',
     ])
 
@@ -588,7 +696,7 @@ def test_oversized_session_starts_a_new_generation(config, task, _history):
     assert "#2" in second_prompt
     assert "PRIOR TRANSCRIPT" in second_prompt
     assert "step 2" in second_prompt
-    assert storage.load_state(paths, slug).generation == 2
+    assert storage.load_binding(paths).current_session.current.n == 2
 
 
 def test_resume_compacts_on_a_session_the_human_advanced(config, task, _history):
@@ -608,13 +716,13 @@ def test_resume_compacts_on_a_session_the_human_advanced(config, task, _history)
     # What the previous run recorded before the takeover: small, resumable.
     storage.save_binding(
         paths,
-        Binding(
+        Binding.root_only(
             root_uuid="root-1",
             provider="fake",
             generations=[Generation(n=1, native_id="ses_old", transcript_bytes=10)],
         ),
     )
-    storage.save_state(paths, TaskState(slug=slug, iteration=1, generation=1))
+    storage.save_state(paths, TaskState(slug=slug, iteration=1))
 
     # What history says now: the human's own turns pushed it over the threshold.
     _history["fork"] = "PRIOR TRANSCRIPT"
@@ -632,7 +740,7 @@ def test_resume_compacts_on_a_session_the_human_advanced(config, task, _history)
         return _managed_runner_ok(prov, spec)
 
     verdicts = iter([
-        '{"verdict":"continue","next_prompt":"keep going"}',
+        '{"verdict":"continue","next":{"prompt":"keep going"}}',
         '{"verdict":"done"}',
     ])
 
@@ -643,7 +751,7 @@ def test_resume_compacts_on_a_session_the_human_advanced(config, task, _history)
     assert seen[0][1] is None
     assert "#2" in seen[0][0]
     assert "PRIOR TRANSCRIPT" in seen[0][0]
-    assert storage.load_binding(paths).current.n == 2
+    assert storage.load_binding(paths).current_session.current.n == 2
 
 
 @pytest.mark.parametrize(
@@ -699,7 +807,7 @@ def test_managed_agent_dropped_for_provider_without_agent_flag(
     config = replace(config, agent="a", model="m", extra_args=("--flag", "x"))
     seen = []
     verdicts = iter([
-        json.dumps({"verdict": "continue", "next_prompt": "step 2"}),
+        json.dumps({"verdict": "continue", "next": {"prompt": "step 2"}}),
         json.dumps({"verdict": "done"}),
     ])
 
@@ -761,7 +869,7 @@ def test_active_step_slot_resolves_and_recomputes_each_turn(config, task):
     verdicts = iter([
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "step 2",
+            "next": {"prompt": "step 2"},
             "checklist_update": {"steps": {
                 "s1": {"status": "active", "model": "thinker"},
             }},
@@ -804,7 +912,7 @@ def test_ledger_records_the_asked_for_model_despite_a_slot_rewrite(config, task)
     verdicts = iter([
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "step 2",
+            "next": {"prompt": "step 2"},
             "checklist_update": {"steps": {"s1": {"model": "thinker"}}},
         }),
         '{"verdict":"done"}',
@@ -892,7 +1000,7 @@ def test_plan_line_records_null_model_and_the_review_line_the_turns(config, task
     config = replace(config, model="cfg-model", models={})
 
     verdicts = iter([
-        '{"verdict":"continue","next_prompt":"go"}',
+        '{"verdict":"continue","next":{"prompt":"go"}}',
         '{"verdict":"done"}',
     ])
     run_task(
@@ -950,7 +1058,7 @@ def test_all_cancelled_checklist_completes_the_lane(config, task):
     )
 
     def operator_invoker(prompt: str) -> str:
-        return '{"verdict":"continue","next_prompt":"go"}'
+        return '{"verdict":"continue","next":{"prompt":"go"}}'
 
     result = run_task(
         slug, config, FakeProvider(), _managed_runner_ok, operator_invoker,
@@ -1240,7 +1348,7 @@ def test_disagreement_reaches_the_operator_prompt(config, task, capsys):
     seen: list[tuple] = []
     prompts: list[str] = []
     responses = iter([
-        '{"verdict":"continue","next_prompt":"step 2"}',
+        '{"verdict":"continue","next":{"prompt":"step 2"}}',
         '{"verdict":"done"}',
     ])
 
@@ -1486,7 +1594,7 @@ def test_empty_slot_binding_never_reaches_the_prompt_as_usable(config, task, cap
     responses = iter([
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "step 2",
+            "next": {"prompt": "step 2"},
             "checklist_update": {"steps": {
                 "s1": {"status": "active", "model": "fast"},
             }},
@@ -1608,7 +1716,7 @@ def test_kiro_rejected_id_is_loud_on_the_resumed_turn(config, task, capsys):
     verdicts = iter([
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "again",
+            "next": {"prompt": "again"},
             "checklist_update": {"steps": {"s1": {"status": "active", "model": "fast"}}},
         }),
         json.dumps({"verdict": "done"}),
@@ -1816,21 +1924,21 @@ def test_stripped_slot_residue_rides_the_next_prompt(config, task, capsys):
     responses = iter([
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "step 2",
+            "next": {"prompt": "step 2"},
             "checklist_update": {"steps": {
                 "s1": {"status": "active", "model": "ghost"},
             }},
         }),
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "step 2",
+            "next": {"prompt": "step 2"},
             "checklist_update": {"steps": {
                 "s1": {"status": "active", "model": "ghost"},
             }},
         }),
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "step 2",
+            "next": {"prompt": "step 2"},
             "checklist_update": {"steps": {
                 "s1": {"status": "active", "model": "ghost"},
             }},
@@ -1989,7 +2097,7 @@ def test_retry_budget_is_shared_and_accumulates_complaints(config, task, capsys)
         "this is prose with no json",  # unparsable
         json.dumps({                    # parses, but names a bad slot
             "verdict": "continue",
-            "next_prompt": "step 2",
+            "next": {"prompt": "step 2"},
             "checklist_update": {"steps": {
                 "s1": {"status": "active", "model": "ghost"},
             }},
@@ -2036,14 +2144,14 @@ def test_plan_phase_bad_slot_is_rejected_too(config, task):
     responses = iter([
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "research the router",
+            "next": {"prompt": "research the router"},
             "checklist_update": {"steps": {
                 "research": {"title": "Find it", "status": "active", "model": "ghost"},
             }},
         }),
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "research the router",
+            "next": {"prompt": "research the router"},
             "checklist_update": {"steps": {
                 "research": {"title": "Find it", "status": "active", "model": "fast"},
             }},
@@ -2085,7 +2193,7 @@ def test_plan_phase_warns_on_both_channels_for_an_on_disk_bad_slot(
     prompts: list[str] = []
     seen: list[tuple] = []
     responses = iter([
-        json.dumps({"verdict": "continue", "next_prompt": "go"}),
+        json.dumps({"verdict": "continue", "next": {"prompt": "go"}}),
         '{"verdict":"done"}',
     ])
 
@@ -2147,7 +2255,7 @@ def test_verdict_naming_default_is_valid_without_a_default_key(config, task, cap
     responses = iter([
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "step 2",
+            "next": {"prompt": "step 2"},
             "checklist_update": {"steps": {
                 "s1": {"status": "active", "model": "default"},
             }},
@@ -2297,7 +2405,7 @@ def test_corrupt_checklist_write_is_restored_struck_and_reasked(config, task, ca
         prompts.append(prompt)
         if len(prompts) == 1:
             paths.checklist.write_text(_CORRUPT_CHECKLIST, encoding="utf-8")
-            return '{"verdict":"continue","next_prompt":"STRIKE-V1","notes":"STRIKE-V1"}'
+            return '{"verdict":"continue","next":{"prompt":"STRIKE-V1"},"notes":"STRIKE-V1"}'
         retry_bytes.append(paths.checklist.read_bytes())
         return _done()
 
@@ -2330,11 +2438,11 @@ def test_valid_but_different_state_write_is_struck_too(config, task):
     def operator_invoker(prompt: str) -> str:
         prompts.append(prompt)
         if len(prompts) == 1:
-            return '{"verdict":"continue","next_prompt":"step 2"}'
+            return '{"verdict":"continue","next":{"prompt":"step 2"}}'
         if len(prompts) == 2:
             before["state"] = paths.state.read_bytes()
             paths.state.write_text(_VALID_STATE_REWRITE, encoding="utf-8")
-            return '{"verdict":"continue","next_prompt":"STRIKE-V2"}'
+            return '{"verdict":"continue","next":{"prompt":"STRIKE-V2"}}'
         retry_bytes.append(paths.state.read_bytes())
         return _done()
 
@@ -2386,7 +2494,7 @@ def test_a_fresh_lane_file_the_call_created_is_removed_before_the_reask(config, 
         prompts.append(prompt)
         if len(prompts) == 1:
             paths.state.write_text(_VALID_STATE_REWRITE, encoding="utf-8")
-            return '{"verdict":"continue","next_prompt":"STRIKE-V4"}'
+            return '{"verdict":"continue","next":{"prompt":"STRIKE-V4"}}'
         absent_on_retry.append(paths.state.exists())
         return _done()
 
@@ -2412,11 +2520,11 @@ def test_a_guarded_file_the_call_deleted_is_restored(config, task):
     def operator_invoker(prompt: str) -> str:
         prompts.append(prompt)
         if len(prompts) == 1:
-            return '{"verdict":"continue","next_prompt":"step 2"}'
+            return '{"verdict":"continue","next":{"prompt":"step 2"}}'
         if len(prompts) == 2:
             before["binding"] = paths.binding.read_bytes()
             paths.binding.unlink()
-            return '{"verdict":"continue","next_prompt":"STRIKE-V4B"}'
+            return '{"verdict":"continue","next":{"prompt":"STRIKE-V4B"}}'
         retry_bytes.append(paths.binding.read_bytes())
         return _done()
 
@@ -2516,7 +2624,7 @@ def _kiro(config):
 
 
 def test_problem_repeat_cap_blocks_before_max_iterations(config, task):
-    """A PROBLEM with no next_prompt re-sends the same prompt; the cap ends the
+    """A PROBLEM with a null next re-sends the same prompt; the cap ends the
     run at the Nth, long before max_iterations could."""
     from dataclasses import replace
 
@@ -2529,7 +2637,7 @@ def test_problem_repeat_cap_blocks_before_max_iterations(config, task):
         return _managed_runner_ok(prov, spec)
 
     def operator_invoker(prompt: str) -> str:
-        return '{"verdict":"problem","next_prompt":null,"notes":"that broke it"}'
+        return '{"verdict":"problem","next":null,"notes":"that broke it"}'
 
     result = run_task(
         slug, config, FakeProvider(), runner, operator_invoker, first_prompt="go"
@@ -2566,12 +2674,12 @@ def test_problem_repeat_cap_resets_on_continue(config, task):
         return _managed_runner_ok(prov, spec)
 
     responses = iter([
-        '{"verdict":"problem","next_prompt":null}',   # repeat 1
-        '{"verdict":"problem","next_prompt":null}',   # repeat 2
-        '{"verdict":"continue","next_prompt":"new plan"}',  # resets
-        '{"verdict":"problem","next_prompt":null}',   # repeat 1 again
-        '{"verdict":"problem","next_prompt":null}',   # repeat 2 again
-        '{"verdict":"problem","next_prompt":null}',   # repeat 3 -> blocked
+        '{"verdict":"problem","next":null}',   # repeat 1
+        '{"verdict":"problem","next":null}',   # repeat 2
+        '{"verdict":"continue","next":{"prompt":"new plan"}}',  # resets
+        '{"verdict":"problem","next":null}',   # repeat 1 again
+        '{"verdict":"problem","next":null}',   # repeat 2 again
+        '{"verdict":"problem","next":null}',   # repeat 3 -> blocked
         '{"verdict":"done"}',                          # must never be reached
     ])
 
@@ -2609,11 +2717,11 @@ def test_problem_repeat_cap_resets_on_a_differing_prompt(config, task):
         return _managed_runner_ok(prov, spec)
 
     responses = iter([
-        '{"verdict":"problem","next_prompt":null}',                # repeat 1
-        '{"verdict":"problem","next_prompt":"try this instead"}',  # differs -> reset
-        '{"verdict":"problem","next_prompt":null}',                # repeat 1 again
-        '{"verdict":"problem","next_prompt":null}',                # repeat 2 again
-        '{"verdict":"problem","next_prompt":null}',                # repeat 3
+        '{"verdict":"problem","next":null}',                # repeat 1
+        '{"verdict":"problem","next":{"prompt":"try this instead"}}',  # differs -> reset
+        '{"verdict":"problem","next":null}',                # repeat 1 again
+        '{"verdict":"problem","next":null}',                # repeat 2 again
+        '{"verdict":"problem","next":null}',                # repeat 3
         '{"verdict":"done"}',                                      # unreachable
     ])
 
@@ -2662,7 +2770,7 @@ def test_problem_repeat_cap_zero_disables_and_max_iterations_governs(
         assert f"[warn] config: [harness] problem_repeat_cap = {cap} is negative" in err
 
     def operator_invoker(prompt: str) -> str:
-        return '{"verdict":"problem","next_prompt":null}'
+        return '{"verdict":"problem","next":null}'
 
     result = run_task(
         slug, resolved, FakeProvider(), _managed_runner_ok, operator_invoker,
@@ -2704,7 +2812,7 @@ def test_default_problem_repeat_cap_is_three(config, task):
     assert config.problem_repeat_cap == 3
 
     def operator_invoker(prompt: str) -> str:
-        return '{"verdict":"problem","next_prompt":null}'
+        return '{"verdict":"problem","next":null}'
 
     result = run_task(
         slug, config, FakeProvider(), _managed_runner_ok, operator_invoker,
@@ -2727,7 +2835,7 @@ def test_reset_context_abandons_session(config, task):
         return _managed_runner_ok(prov, spec)
 
     verdicts = iter([
-        json.dumps({"verdict": "continue", "next_prompt": "step 2", "reset_context": True}),
+        json.dumps({"verdict": "continue", "next": {"prompt": "step 2", "reset_context": True}}),
         '{"verdict":"done"}',
     ])
 
@@ -2742,7 +2850,7 @@ def test_reset_context_abandons_session(config, task):
     assert second_resume is None
     assert "#2" in second_prompt
     assert "step 2" in second_prompt
-    assert storage.load_state(paths, slug).generation == 2
+    assert storage.load_binding(paths).current_session.current.n == 2
 
 
 def test_new_task_plans_before_first_turn(config, task):
@@ -2755,7 +2863,7 @@ def test_new_task_plans_before_first_turn(config, task):
     verdicts = iter([
         json.dumps({
             "verdict": "continue",
-            "next_prompt": "research the router",
+            "next": {"prompt": "research the router"},
             "checklist_update": {"steps": {
                 "research": {"title": "Find the router", "status": "active"},
                 "route": {"title": "Add the route"},

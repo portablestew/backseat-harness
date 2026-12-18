@@ -214,7 +214,7 @@ def slot_argv(ws: Path) -> None:
 def problem_cap(ws: Path) -> None:
     """(c) Identical-prompt PROBLEMs are capped before max_iterations.
 
-    §6: an operator answering ``problem`` with ``next_prompt: null`` leaves the
+    An operator answering ``problem`` with a null ``next`` leaves the
     prompt unchanged, so the same prompt re-sends. The cap stops the run; the
     reason string and iteration count are printed as the run produced them.
     """
@@ -238,7 +238,7 @@ def problem_cap(ws: Path) -> None:
             config,
             get_provider("opencode"),
             _recording_runner(seen),
-            lambda p: '{"verdict":"problem","next_prompt":null,"notes":"still broken"}',
+            lambda p: '{"verdict":"problem","next":null,"notes":"still broken"}',
             first_prompt=PROMPT_FIRST,
         )
 

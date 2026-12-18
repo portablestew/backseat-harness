@@ -32,6 +32,7 @@ than losing it to a buffer that was never flushed.
 from __future__ import annotations
 
 import contextvars
+from collections.abc import Iterable
 from pathlib import Path
 
 from backseat_harness import marker as marker_mod
@@ -89,8 +90,11 @@ def current() -> Path | None:
     return _current.get()
 
 
-def redact_file(path: Path, root_uuid: str) -> None:
-    """Rewrite a finished call log with the task's root UUID removed.
+def redact_file(path: Path, root_uuid: str | Iterable[str]) -> None:
+    """Rewrite a finished call log with the task's root UUID, or UUIDs, removed.
+
+    A task with one session per cwd passes every session's UUID: a log of one
+    session's turn can quote another's.
 
     Called by the loop, which owns the binding, after the caller has parsed what
     it needed. The file rather than the string the caller held: the on-disk log

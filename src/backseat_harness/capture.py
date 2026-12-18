@@ -21,12 +21,17 @@ stays visible.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from backseat_harness import history
 from backseat_harness import marker as marker_mod
 
 
-def capture(search: str, history_provider: str, root_uuid: str) -> str | None:
+def capture(search: str, history_provider: str, root_uuid: str | Iterable[str]) -> str | None:
     """Load the managed session's full transcript, redacted and ready to write.
+
+    ``root_uuid`` is every UUID to remove: the session's own and, for a task
+    with a session per cwd, the others'.
 
     Returns the string to write, or ``None`` when there is nothing to capture
     yet (no matching session, or an empty one). Callers treat ``None`` as "skip

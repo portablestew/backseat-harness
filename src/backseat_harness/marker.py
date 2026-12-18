@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Iterable
 
 # The managed marker's UUID token: exactly 36 hex/hyphen characters. Shared
 # with the plan tag below, so both families accept the same real-UUID shape.
@@ -162,16 +163,24 @@ def format_operator_marker(slug: str = "", phase: str = "") -> str:
 REDACTED_ROOT = "<task-root>"
 
 
-def redact(text: str, root_uuid: str) -> str:
-    """Remove the task's root UUID from ``text``.
+def redact(text: str, root_uuid: str | Iterable[str]) -> str:
+    """Remove the task's root UUID, or each of several, from ``text``.
 
     Used on the managed-session fork before it goes into an operator prompt.
     The operator's own session is stored by the same CLI, so an unredacted fork
     would make every review a second session matching the marker search -- and
     the newest match would win, pointing sizing and compaction at the operator
     instead of the managed agent. The generation ordinal stays visible.
+
+    A task with one session per cwd has one UUID per session, and any of them
+    reaching an agent's stored chat would match that session's search, so the
+    callers pass every session's.
     """
-    return text.replace(root_uuid, REDACTED_ROOT)
+    uuids = [root_uuid] if isinstance(root_uuid, str) else list(root_uuid)
+    for one in uuids:
+        if one:
+            text = text.replace(one, REDACTED_ROOT)
+    return text
 
 
 def redact_all(text: str) -> str:

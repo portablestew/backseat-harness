@@ -636,7 +636,7 @@ def test_a_generate_request_is_consumed_and_spawned_for_its_staging(
 def test_a_generate_request_for_a_file_source_passes_its_key_through(
     workspace: Path, daemon: Daemon, monkeypatch, key
 ):
-    """1d: the consumer hands the manifest's ``file:`` key to the launcher exactly
+    """The consumer hands the manifest's ``file:`` key to the launcher exactly
     as stored. The path names no real file, so a consumer that opened or
     resolved it would change the key or drop the request."""
     ws = _register(workspace)

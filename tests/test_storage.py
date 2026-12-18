@@ -1,34 +1,127 @@
+import json
 import os
 from pathlib import Path
 
 import pytest
 
 from backseat_harness import storage
-from backseat_harness.models import Binding, Generation, LedgerEntry, TaskState, VerdictKind
+from backseat_harness.models import (
+    Binding,
+    BindingFormatError,
+    Generation,
+    LedgerEntry,
+    Next,
+    Session,
+    TaskState,
+    VerdictKind,
+)
 
 
 def test_state_roundtrip(config):
     paths = config.task_paths("t1")
-    state = TaskState(slug="t1", iteration=5, generation=2)
+    state = TaskState(slug="t1", iteration=5)
     storage.save_state(paths, state)
     loaded = storage.load_state(paths, "t1")
     assert loaded.iteration == 5
-    assert loaded.generation == 2
     assert loaded.slug == "t1"
+
+
+def test_state_json_has_no_generation(config):
+    paths = config.task_paths("t1")
+    storage.save_state(paths, TaskState(slug="t1", iteration=5))
+    assert "generation" not in json.loads(paths.state.read_text(encoding="utf-8"))
+
+    # A state.json an older version wrote still loads, and a rewrite drops the key.
+    paths.state.write_text(
+        json.dumps({"v": 2, "slug": "t1", "iteration": 6, "generation": 7}), encoding="utf-8"
+    )
+    loaded = storage.load_state(paths, "t1")
+    assert loaded.iteration == 6
+    storage.save_state(paths, loaded)
+    assert "generation" not in json.loads(paths.state.read_text(encoding="utf-8"))
 
 
 def test_binding_roundtrip(config):
     paths = config.task_paths("t1")
-    binding = Binding(
+    binding = Binding.root_only(
         root_uuid="root-1",
         provider="fake",
         generations=[Generation(n=1, native_id="s1", transcript_bytes=42)],
     )
     storage.save_binding(paths, binding)
     loaded = storage.load_binding(paths)
-    assert loaded.root_uuid == "root-1"
-    assert loaded.current.native_id == "s1"
-    assert loaded.current.transcript_bytes == 42
+    assert loaded.current_session.root_uuid == "root-1"
+    assert loaded.current_session.current.native_id == "s1"
+    assert loaded.current_session.current.transcript_bytes == 42
+
+
+def test_binding_v3_round_trips_sessions_and_current(config):
+    paths = config.task_paths("t1")
+    binding = Binding(
+        sessions={
+            ".": Session(
+                root_uuid="root-1",
+                provider="fake",
+                generations=[Generation(n=1, native_id="s1", transcript_bytes=42, provider="fake")],
+            ),
+            "src/PkgA": Session(root_uuid="root-2", provider="fake", cwd="src/PkgA"),
+        },
+        current_cwd="src/PkgA",
+    )
+
+    storage.save_binding(paths, binding)
+
+    data = json.loads(paths.binding.read_text(encoding="utf-8"))
+    assert data["v"] == 3
+    assert data["current"] == "src/PkgA"
+    assert list(data["sessions"]) == [".", "src/PkgA"]
+    assert data["sessions"]["."]["root_uuid"] == "root-1"
+    assert data["sessions"]["."]["generations"][0]["native_id"] == "s1"
+    assert data["sessions"]["src/PkgA"]["generations"] == []
+    assert storage.load_binding(paths) == binding
+
+
+_V2_BINDING = {
+    "v": 2,
+    "root_uuid": "root-1",
+    "provider": "fake",
+    "generations": [
+        {"n": 1, "native_id": "ses_old", "transcript_bytes": 10, "mtime": 0.0, "provider": "fake"}
+    ],
+}
+_V1_BINDING = {
+    "v": 1,
+    "root_uuid": "root-1",
+    "provider": "fake",
+    "generations": [{"n": 1, "native_id": "ses_old", "transcript_bytes": 10, "mtime": 0.0}],
+}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        _V2_BINDING,
+        _V1_BINDING,
+        [_V2_BINDING],
+        {},
+        {"v": 2, "current": ".", "sessions": {}},
+    ],
+    ids=["v2", "v1", "list", "empty-object", "v2-with-sessions-map"],
+)
+def test_old_format_binding_is_a_clear_error(config, content):
+    paths = config.task_paths("t1")
+    paths.root.mkdir(parents=True, exist_ok=True)
+    paths.binding.write_text(json.dumps(content), encoding="utf-8")
+
+    with pytest.raises(BindingFormatError) as raised:
+        storage.load_binding(paths)
+    with pytest.raises(BindingFormatError):
+        Binding.from_dict(content)
+
+    message = str(raised.value)
+    assert "older format" in message
+    assert "previous" in message
+    assert not isinstance(raised.value, KeyError)
 
 
 def test_ledger_append_only(config):
@@ -60,18 +153,66 @@ def test_ledger_records_next_prompt(config):
         LedgerEntry(
             iteration=1, generation=1, verdict=VerdictKind.CONTINUE,
             exit_code=0, timed_out=False, duration_s=1.0,
-            notes="planned", next_prompt="research the router",
+            notes="planned", next=Next(prompt="research the router"),
         ),
     )
     (entry,) = list(storage.read_ledger(paths))
-    assert entry.next_prompt == "research the router"
+    assert entry.next.prompt == "research the router"
     # Terminal entries carry no prompt; the field round-trips as None.
     assert LedgerEntry.from_dict(
         LedgerEntry(
             iteration=2, generation=1, verdict=VerdictKind.DONE,
             exit_code=0, timed_out=False, duration_s=0.0,
         ).to_dict()
-    ).next_prompt is None
+    ).next is None
+
+
+def test_a_ledger_line_carries_the_next_object(config):
+    paths = config.task_paths("t1")
+    queued = Next(prompt="p", cwd="src/PkgA", reset_context=True)
+    storage.append_ledger(
+        paths,
+        LedgerEntry(
+            iteration=1, generation=1, verdict=VerdictKind.CONTINUE,
+            exit_code=0, timed_out=False, duration_s=1.0, next=queued,
+        ),
+    )
+    storage.append_ledger(
+        paths,
+        LedgerEntry(
+            iteration=2, generation=1, verdict=VerdictKind.DONE,
+            exit_code=0, timed_out=False, duration_s=1.0,
+        ),
+    )
+
+    rows = [json.loads(line) for line in paths.ledger.read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["next"] == {"prompt": "p", "cwd": "src/PkgA", "reset_context": True}
+    assert rows[1]["next"] is None
+    for row in rows:
+        assert "next_prompt" not in row and "reset_context" not in row
+    first, last = list(storage.read_ledger(paths))
+    assert first.next == queued
+    assert last.next is None
+
+
+def test_a_flat_ledger_line_loads_with_no_next(config):
+    paths = config.task_paths("t1")
+    paths.ledger.parent.mkdir(parents=True, exist_ok=True)
+    paths.ledger.write_text(
+        '{"at": 1790664771.0, "phase": "review", "model": null, "iteration": 3, '
+        '"generation": 1, "verdict": "continue", "exit_code": 0, "timed_out": false, '
+        '"duration_s": 1.0, "notes": "old", "next_prompt": "step 2", '
+        '"owner_brief": null, "reset_context": true}\n',
+        encoding="utf-8",
+    )
+
+    (entry,) = list(storage.read_ledger(paths))
+
+    assert entry.iteration == 3
+    assert entry.next is None  # the flat keys are not read
+    written = entry.to_dict()
+    assert written["next"] is None
+    assert "next_prompt" not in written and "reset_context" not in written
 
 
 def test_load_missing_returns_defaults(config):
@@ -128,16 +269,17 @@ def test_ledger_reads_back_without_the_derived_field(config):
             '{"at": 1790664771.0685432, "at_local": "2026-09-29T10:00:00-07:00", '
             '"phase": "plan", "iteration": 0, "generation": 1, '
             '"verdict": "continue", "exit_code": 0, "timed_out": false, '
-            '"duration_s": 0.0, "notes": "planned", "next_prompt": "step 1", '
-            '"reset_context": false, "owner_brief": null}',
+            '"duration_s": 0.0, "notes": "planned", '
+            '"next": {"prompt": "step 1", "cwd": null, "reset_context": false}, '
+            '"owner_brief": null}',
         ),
         (
             "owner_brief",
             '{"at": 1790664771.0685432, "at_local": "2026-09-29T10:00:00-07:00", '
             '"phase": "plan", "model": null, "iteration": 0, "generation": 1, '
             '"verdict": "continue", "exit_code": 0, "timed_out": false, '
-            '"duration_s": 0.0, "notes": "planned", "next_prompt": "step 1", '
-            '"reset_context": false}',
+            '"duration_s": 0.0, "notes": "planned", '
+            '"next": {"prompt": "step 1", "cwd": null, "reset_context": false}}',
         ),
     ],
 )
@@ -148,7 +290,7 @@ def test_ledger_reads_back_a_line_written_before_a_field_existed(config, absent_
     (entry,) = list(storage.read_ledger(paths))
     assert getattr(entry, absent_field) is None
     assert entry.phase == "plan"
-    assert entry.next_prompt == "step 1"
+    assert entry.next.prompt == "step 1"
     # Round-tripping the old line back out writes the field as null.
     assert entry.to_dict()[absent_field] is None
 
@@ -302,3 +444,29 @@ def test_owner_remarks_skip_lines_that_do_not_parse(config):
         encoding="utf-8",
     )
     assert storage.read_owner_remarks(paths) == ["kept"]
+
+
+def test_a_ledger_line_carries_its_cwd_and_an_old_line_has_none(config):
+    paths = config.task_paths("t1")
+    paths.root.mkdir(parents=True, exist_ok=True)
+    storage.append_ledger(
+        paths,
+        LedgerEntry(
+            iteration=2, generation=3, verdict=VerdictKind.CONTINUE, exit_code=0,
+            timed_out=False, duration_s=1.0, cwd="src/PkgA",
+            next=Next(prompt="go", cwd="src/PkgA"),
+        ),
+    )
+    old = {
+        "iteration": 1, "generation": 1, "verdict": "continue", "exit_code": 0,
+        "timed_out": False, "duration_s": 0.5, "next": None,
+    }
+    with paths.ledger.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(old) + "\n")
+
+    written, before = storage.read_ledger(paths)
+
+    assert json.loads(paths.ledger.read_text(encoding="utf-8").splitlines()[0])["cwd"] == "src/PkgA"
+    assert (written.cwd, written.next.cwd) == ("src/PkgA", "src/PkgA")
+    # A line written before the field existed loads, with no cwd.
+    assert before.cwd is None

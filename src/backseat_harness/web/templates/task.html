@@ -212,6 +212,12 @@
         <td>Provider</td>
         <td>{{ task.provider }}</td>
       </tr>
+      {% if task.binding_note %}
+      <tr>
+        <td>Binding</td>
+        <td><em>{{ task.binding_note }}</em></td>
+      </tr>
+      {% endif %}
       {% if task.active_step_ids %}
       <tr>
         <td>Active</td>
@@ -343,6 +349,37 @@
   </ul>
   {% endif %}
 </section>
+
+{% if task.sessions %}
+<section>
+  <h4>Sessions</h4>
+  {# One managed chat chain per cwd. The transcript link opens the session's
+     newest chat in the shared viewer, carrying this page as the back target. #}
+  {% set sq = '?from=' ~ (('/ws/' ~ ws_id ~ '/tasks/' ~ task.slug) | urlencode) ~ '&label=' ~ (task.slug | urlencode) %}
+  <table class="data-table sessions-table">
+    <thead>
+      <tr>
+        <th>cwd</th>
+        <th>Provider</th>
+        <th>Generation</th>
+        <th>Last turn</th>
+        <th>Transcript</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in task.sessions %}
+      <tr{% if s.current %} class="current-session" aria-current="true"{% endif %}>
+        <td><code>{{ s.cwd }}</code>{% if s.current %} <span class="badge" data-status="active">current</span>{% endif %}</td>
+        <td>{{ s.provider }}</td>
+        <td>{% if s.generation is not none %}{{ s.generation }}{% else %}—{% endif %}</td>
+        <td>{% if s.last_iteration %}iteration {{ s.last_iteration }}{% else %}—{% endif %}</td>
+        <td>{% if s.href %}<a href="{{ s.href ~ sq }}">transcript</a>{% else %}—{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
 
 <section>
   <h4>Raw files</h4>

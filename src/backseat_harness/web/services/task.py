@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
 
-from backseat_harness import db, manager, spawn, storage
+from backseat_harness import db, history, manager, spawn, storage
 from backseat_harness.config import (
     DEFAULT_MANAGER_PROVIDER,
     STAGING_PREFIX,
@@ -37,7 +37,7 @@ from backseat_harness.config import (
     load_config,
     sanitize_slug,
 )
-from backseat_harness.models import TaskStatus
+from backseat_harness.models import BindingFormatError, TaskStatus
 from backseat_harness.providers import get_provider
 from backseat_harness.spawn import cli_argv
 from backseat_harness.web.paths import resolve_inside
@@ -239,11 +239,13 @@ def _chat_href(key: object) -> str | None:
     """A chat-viewer URL for a stored session key, or None when unusable.
 
     The key is chat-mother-forker's own ``provider:conversation_id`` shape, which
-    is exactly what ``/chat/<provider>/<conversation_id>`` accepts.
+    is exactly what ``/chat/<provider>/<conversation_id>`` accepts. A key built
+    from a CLI's native id (kiro's ``sess_<uuid>``) is put into the store's form
+    first (``history.normalize_key``), or the viewer would not find the chat.
     """
     if not isinstance(key, str) or not key:
         return None
-    provider, sep, conversation_id = key.partition(":")
+    provider, sep, conversation_id = history.normalize_key(key).partition(":")
     if not sep or not provider or not conversation_id:
         return None
     return f"/chat/{provider}/{quote(conversation_id, safe='')}"
@@ -312,30 +314,41 @@ def _manager_transcript_href(task_dir: Path) -> str | None:
     return _chat_href(manifest.get("manager_session"))
 
 
+def _session_href(session) -> str | None:
+    """The live-transcript URL of one session: its newest generation with an id.
+
+    So a generation whose first turn has not reported an id yet still points at
+    the previous turn's still-readable chat. The provider is the generation's
+    own, so a chat started under another CLI before a switch opens under the
+    store that holds it; a generation with none falls back to its session's.
+    """
+    gen = next((g for g in reversed(session.generations) if g.native_id), None)
+    if gen is None:
+        return None
+    try:
+        history_provider = get_provider(gen.provider or session.provider).history_provider
+    except Exception:
+        return None
+    return _chat_href(f"{history_provider}:{gen.native_id}")
+
+
 def _managed_transcript_href(task_dir: Path) -> str | None:
     """The managed session's live-transcript URL, or None.
 
     ``binding.json`` names the current generation's native session id, so the
     regular chat viewer can render the *session* -- which the CLI keeps writing
     as a turn runs -- rather than the ``transcript.md`` snapshot the loop only
-    rewrites once a turn ends. The newest generation that recorded an id wins,
-    so a generation whose first turn has not reported one yet still points at
-    the previous turn's still-readable session.
+    rewrites once a turn ends. The page link is the current session's (the one
+    the last turn ran in); every session's own link is in the Sessions table.
     """
     try:
         binding = storage.load_binding(TaskPaths(task_dir))
     except Exception:
         return None
-    if binding is None:
+    session = binding.current_session if binding is not None else None
+    if session is None:
         return None
-    gen = next((g for g in reversed(binding.generations) if g.native_id), None)
-    if gen is None or not gen.native_id:
-        return None
-    try:
-        history_provider = get_provider(gen.provider or binding.provider).history_provider
-    except Exception:
-        return None
-    return _chat_href(f"{history_provider}:{gen.native_id}")
+    return _session_href(session)
 
 
 #: Badge text for each :func:`manager.generation_state` value.
@@ -417,6 +430,50 @@ def resolve_workspace(ws_id: int) -> Path | None:
 
 
 @dataclass(frozen=True)
+class SessionRow:
+    """One managed session of a task (one cwd), as the Sessions table shows it.
+
+    Carries no root UUID: a UUID is the session's identity in the chat history
+    and the page has no use for it. ``href`` is the chat-viewer URL of the
+    session's newest generation that recorded an id, or None before one has.
+    """
+
+    cwd: str
+    provider: str
+    #: Newest generation number; None for a session that has not run a turn.
+    generation: int | None
+    #: The lane iteration of the session's last turn; 0 if it has not run one.
+    last_iteration: int
+    current: bool
+    href: str | None
+
+
+def _task_sessions(task_dir: Path) -> list[SessionRow]:
+    """Every session of the lane in the binding's order, the current one marked.
+
+    Empty when the lane has no binding or one this version does not read: the
+    page never fails on this read.
+    """
+    try:
+        binding = storage.load_binding(TaskPaths(task_dir))
+    except Exception:
+        return []
+    if binding is None:
+        return []
+    return [
+        SessionRow(
+            cwd=session.cwd,
+            provider=session.provider,
+            generation=session.current.n if session.current else None,
+            last_iteration=session.last_iteration,
+            current=session.cwd == binding.current_cwd,
+            href=_session_href(session),
+        )
+        for session in binding.sessions.values()
+    ]
+
+
+@dataclass(frozen=True)
 class TaskDetail:
     """Complete task data for the read-only viewer (step 7.1)."""
 
@@ -464,6 +521,12 @@ class TaskDetail:
     #: Chat-viewer URL for the generate-task manager, when the lane was promoted
     #: from a generation that recorded its session.
     manager_href: str | None = None
+    #: One line saying the lane's ``binding.json`` is in an older format this
+    #: version does not read; None for a v3 binding or none at all.
+    binding_note: str | None = None
+    #: One row per managed session (cwd) in the binding's order; empty when the
+    #: lane has none or its binding is in an older format.
+    sessions: list[SessionRow] = field(default_factory=list)
 
 
 def _task_provider(ws_path: Path, task_dir: Path) -> str:
@@ -478,14 +541,31 @@ def _task_provider(ws_path: Path, task_dir: Path) -> str:
     """
     try:
         binding = storage.load_binding(TaskPaths(task_dir))
-        if binding is not None and binding.provider:
-            return binding.provider
+        session = binding.current_session if binding is not None else None
+        if session is not None and session.provider:
+            return session.provider
     except Exception:
         pass
     try:
         return load_config(ws_path).provider or DEFAULT_MANAGER_PROVIDER
     except Exception:
         return DEFAULT_MANAGER_PROVIDER
+
+
+def _task_generation(task_dir: Path) -> int:
+    """The current session's newest generation number, for the Generation row.
+
+    1 when the lane has no binding, no session or a session with no generation,
+    and when the binding cannot be read: the page never fails on this read.
+    """
+    try:
+        binding = storage.load_binding(TaskPaths(task_dir))
+        session = binding.current_session if binding is not None else None
+        if session is not None and session.current is not None:
+            return session.current.n
+    except Exception:
+        pass
+    return 1
 
 
 def _lane_uptime(ws_path: Path, slug: str, status: str) -> tuple[str, str]:
@@ -594,13 +674,11 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
         state = storage.load_state(TaskPaths(task_dir), slug)
         status = status_value(task_dir, state.status)
         iteration = state.iteration
-        generation = state.generation
         reason = state.reason
         updated_at = state.updated_at
     except Exception:
         status = _raw_state_status(task_dir) or TaskStatus.CONTINUE.value
         iteration = 0
-        generation = 1
         reason = ""
         try:
             updated_at = goal_path.stat().st_mtime
@@ -627,6 +705,14 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
     except Exception:
         # The page never fails on a diagnostic read.
         owner_remarks = []
+    try:
+        storage.load_binding(TaskPaths(task_dir))
+        binding_note = None
+    except BindingFormatError:
+        binding_note = "older format (v2)"
+    except Exception:
+        # The page never fails on a diagnostic read.
+        binding_note = None
 
     return TaskDetail(
         slug=slug,
@@ -636,7 +722,7 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
         run_action=run_action_for(task_dir, status),
         provider=_task_provider(ws_path, task_dir),
         iteration=iteration,
-        generation=generation,
+        generation=_task_generation(task_dir),
         reason=reason,
         updated_at=updated_at,
         checklist=steps,
@@ -650,6 +736,8 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
         managed_href=_managed_transcript_href(task_dir),
         operator_href=_operator_transcript_href(ws_path, slug, task_dir),
         manager_href=_manager_transcript_href(task_dir),
+        binding_note=binding_note,
+        sessions=_task_sessions(task_dir),
     )
 
 

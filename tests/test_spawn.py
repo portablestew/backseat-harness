@@ -480,7 +480,7 @@ def test_generate_task_detached_cli_spawns_the_generation_with_log_stdio(
 def test_generate_task_detached_cli_passes_a_file_key_through_untouched(
     monkeypatch, tmp_path, key
 ):
-    """1d: the launcher never opens, resolves or rewrites a ``file:`` key.
+    """The launcher never opens, resolves or rewrites a ``file:`` key.
 
     None of these paths exists, so a launcher that resolved or opened the key
     would change it or fail.
@@ -526,3 +526,42 @@ def test_generate_task_detached_cli_appends_to_an_existing_log(monkeypatch, tmp_
 
     # Append mode: the log holds every attempt, never just the last one.
     assert log_path.read_bytes() == b"earlier attempt\nchild output\n"
+
+
+def test_the_child_sees_pwd_equal_to_its_cwd(tmp_path, monkeypatch):
+    """Popen's cwd leaves PWD as inherited; the child must see its own cwd."""
+    monkeypatch.setenv("PWD", "/somewhere/else")
+    (tmp_path / "pkg").mkdir()
+    where = (tmp_path / "pkg").resolve()
+
+    call = spawn.run_with_timeout(
+        [sys.executable, "-c", "import os; print(os.environ['PWD']); print(os.getcwd())"],
+        cwd=where,
+        input="",
+        timeout_s=60,
+    )
+
+    assert call.returncode == 0
+    assert call.stdout.split() == [str(where), str(where)]
+
+
+def test_an_interactive_child_sees_pwd_equal_to_its_cwd(tmp_path, monkeypatch):
+    """subprocess's cwd leaves PWD as inherited; the human's CLI must see its own."""
+    monkeypatch.setenv("PWD", "/somewhere/else")
+    (tmp_path / "pkg").mkdir()
+    where = (tmp_path / "pkg").resolve()
+    out = tmp_path / "seen.txt"
+
+    class _Provider:
+        name = "fake"
+
+        def interactive_command(self, native_session_id):
+            code = (
+                "import os, sys; "
+                "open(sys.argv[1], 'w').write(os.environ['PWD'] + '\\n' + os.getcwd())"
+            )
+            return [sys.executable, "-c", code, str(out)]
+
+    assert spawn.run_interactive(_Provider(), None, where) == 0
+
+    assert out.read_text(encoding="utf-8").split("\n") == [str(where), str(where)]

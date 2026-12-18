@@ -94,13 +94,13 @@ def test_a_real_turn_writes_a_redacted_log_and_recovers_the_session_id(
     # The session id made it out of the log and onto the binding, which is the
     # part that would break if read-back were not byte-identical to the pipe.
     binding = storage.load_binding(paths)
-    assert binding.current.native_id == "ses_real"
+    assert binding.current_session.current.native_id == "ses_real"
 
     # And the root UUID is gone from disk, even though the CLI echoed the prompt
     # -- which carries the marker -- straight into the log. The redacted
     # placeholder is present in its place, so redaction ran on this file rather
     # than on some other copy of the stream.
-    root_uuid = binding.root_uuid
+    root_uuid = binding.current_session.root_uuid
     assert root_uuid not in text
     assert marker_mod.REDACTED_ROOT in text
 

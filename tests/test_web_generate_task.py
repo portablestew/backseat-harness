@@ -226,7 +226,7 @@ def test_valid_post_spawns_a_detached_generate_task_and_redirects(workspace, cha
 def test_the_web_launcher_passes_a_file_key_through_untouched(
     workspace, spawned, key
 ):
-    """1d: ``generate_task_detached`` never opens, resolves or rewrites a ``file:`` key."""
+    """``generate_task_detached`` never opens, resolves or rewrites a ``file:`` key."""
     ws_arg = str(workspace.resolve())
 
     task_service.generate_task_detached(workspace, key, "_gen-x")

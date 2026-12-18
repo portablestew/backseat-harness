@@ -8,6 +8,8 @@ backseat-harness automates vibecoding toward a goal. You write the goal once, as
 
 The managed agent keeps the long-horizon context across the whole task, instead of passing lossy summaries between agents. The operator is a fresh, adversarial reviewer: it starts each review cold and reads the full diff itself, along with a transcript of the managed agent session. Rather than a fixed pipeline of stages, it is a continuous, unstructured adversary. Each managed turn is a plain session of the provider's own CLI, so you can intervene and `takeover` a lane and drive it yourself at any time.
 
+A task's turns can run in sub-directories of the workspace, such as one package of a larger repo. The operator picks where each turn runs, each directory keeps its own managed session, and `status` and the web task page list them all.
+
 ## Requirements
 
 - Python 3.11 or newer.
@@ -46,6 +48,8 @@ The quick start sets up [Caddy](https://caddyserver.com) in front of the web int
 uv tool upgrade backseat-harness
 backseat-harness daemon restart   # restart the daemon on the new version
 ```
+
+Tasks in flight are not migrated: the session file (`binding.json`) changed format. Finish them first. `run` on a lane left in the old format is refused with a message that says so. A lane still marked `continue` is also marked blocked, so the daemon stops picking it up; a finished lane, or one waiting on a question, keeps its status.
 
 ## Web interface
 

@@ -1463,10 +1463,15 @@ def test_task_page_matches_the_polish_brief(workspace: Path):
     (lane / "binding.json").write_text(
         json.dumps(
             {
-                "v": 1,
-                "root_uuid": "11111111-2222-3333-4444-555555555555",
-                "provider": "claude",
-                "generations": [{"n": 1, "native_id": "sess-polish"}],
+                "v": 3,
+                "current": ".",
+                "sessions": {
+                    ".": {
+                        "root_uuid": "11111111-2222-3333-4444-555555555555",
+                        "provider": "claude",
+                        "generations": [{"n": 1, "native_id": "sess-polish"}],
+                    }
+                },
             }
         ),
         encoding="utf-8",
@@ -1518,7 +1523,7 @@ def test_task_page_matches_the_polish_brief(workspace: Path):
     assert "<td>Provider</td>" in meta and "<td>claude</td>" in meta
     assert meta.index("<td>Provider</td>") < meta.index("<td>Iteration</td>")
     assert "<td>Iteration</td>" in meta and "<td>3</td>" in meta
-    assert "<td>Generation</td>" in meta and "<td>2</td>" in meta
+    assert re.search(r"<td>Generation</td>\s*<td>1</td>", meta)  # the binding's n, not state.json's
     assert "waiting on a decision" in meta
 
     # Goal box: padded/margined like the transcript box.
@@ -1811,14 +1816,237 @@ def _write_managed_lane(
     (lane / "binding.json").write_text(
         json.dumps(
             {
-                "v": 1,
-                "root_uuid": _MARKER_ROOT_UUID,
-                "provider": provider,
-                "generations": [{"n": 1, "native_id": native_id}],
+                "v": 3,
+                "current": ".",
+                "sessions": {
+                    ".": {
+                        "root_uuid": _MARKER_ROOT_UUID,
+                        "provider": provider,
+                        "generations": [{"n": 1, "native_id": native_id}],
+                    }
+                },
             }
         ),
         encoding="utf-8",
     )
+
+
+def test_task_page_renders_with_an_old_format_binding(workspace: Path):
+    """A binding in the v2 shape is not read: the page still renders, says so in
+    one line, and has no managed-agent link or session rows."""
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "old-lane"
+    lane.mkdir(parents=True)
+    (lane / "goal.md").write_text("goal for old lane\n", encoding="utf-8")
+    (lane / "binding.json").write_text(
+        json.dumps(
+            {
+                "v": 2,
+                "root_uuid": _MARKER_ROOT_UUID,
+                "provider": "opencode",
+                "generations": [{"n": 1, "native_id": "ses_old", "provider": "opencode"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}/tasks/old-lane")
+
+    assert page.status_code == 200
+    assert "older format (v2)" in page.text
+    assert "Sessions" not in page.text
+    assert "managed agent" not in page.text
+    assert "ses_old" not in page.text
+
+
+def test_lane_index_skips_an_old_format_lane_and_keeps_a_v3_one(workspace: Path):
+    """Chat search reads no old-format state: that lane drops out of the index,
+    and a v3 lane in the same workspace is still indexed."""
+    from backseat_harness.web.services.chat_search import _lane_index
+
+    _write_managed_lane(workspace, "new-lane", native_id="ses_new")
+    old = workspace / ".backseat" / "tasks" / "old-lane"
+    old.mkdir(parents=True)
+    (old / "binding.json").write_text(
+        json.dumps(
+            {
+                "v": 2,
+                "root_uuid": "22222222-2222-3333-4444-555555555555",
+                "provider": "opencode",
+                "generations": [{"n": 1, "native_id": "ses_old"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    index = _lane_index(str(workspace))
+
+    lane = workspace / ".backseat" / "tasks" / "new-lane"
+    assert index == {_MARKER_ROOT_UUID: lane, "ses_new": lane}
+
+
+# A second root UUID, for a package-cwd session of the same task as ``_MARKER``.
+_MARKER_PKG_UUID = "7d0c4e1a-3b52-4f8e-9a61-2c5e8b9d1f03"
+_MARKER_PKG = f"<meta>START SESSION {_MARKER_PKG_UUID} #1</meta>"
+
+
+def _write_two_session_lane(
+    ws: Path,
+    slug: str = "pkg-lane",
+    *,
+    root_uuid: str = _MARKER_ROOT_UUID,
+    pkg_uuid: str = _MARKER_PKG_UUID,
+) -> Path:
+    """A lane with a root session (two generations) and a ``src/PkgA`` session."""
+    lane = ws / ".backseat" / "tasks" / slug
+    lane.mkdir(parents=True)
+    (lane / "goal.md").write_text(f"goal for {slug}\n", encoding="utf-8")
+    (lane / "state.json").write_text(
+        json.dumps({"slug": slug, "status": "continue"}), encoding="utf-8"
+    )
+    (lane / "binding.json").write_text(
+        json.dumps(
+            {
+                "v": 3,
+                "current": "src/PkgA",
+                "sessions": {
+                    ".": {
+                        "root_uuid": root_uuid,
+                        "provider": "opencode",
+                        "generations": [
+                            {"n": 1, "native_id": "ses_root_1"},
+                            {"n": 2, "native_id": "ses_root_2"},
+                        ],
+                    },
+                    "src/PkgA": {
+                        "root_uuid": pkg_uuid,
+                        "provider": "opencode",
+                        "generations": [{"n": 1, "native_id": "ses_pkg_1"}],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return lane
+
+
+def test_lane_index_covers_every_session(workspace: Path):
+    """Both sessions' root UUIDs and every generation's native id map to the lane.
+
+    The old-format case is ``test_lane_index_skips_an_old_format_lane_and_keeps_a_v3_one``
+    above, unedited, and ``test_search_rows_hold_only_the_v3_lane_beside_a_v2_one`` below
+    checks the same through the search result rows.
+    """
+    from backseat_harness.web.services.chat_search import _lane_index
+
+    lane = _write_two_session_lane(workspace)
+
+    assert _lane_index(str(workspace)) == {
+        _MARKER_ROOT_UUID: lane,
+        _MARKER_PKG_UUID: lane,
+        "ses_root_1": lane,
+        "ses_root_2": lane,
+        "ses_pkg_1": lane,
+    }
+
+
+def test_task_page_lists_the_sessions(workspace: Path):
+    """One Sessions row per cwd with the current one marked and a transcript link per
+    session, and the page's own rows (Provider, Generation, managed agent) read the current
+    session, not the root's."""
+    ws_id = _register_workspace(workspace)
+    lane = workspace / ".backseat" / "tasks" / "multi-lane"
+    lane.mkdir(parents=True)
+    (lane / "goal.md").write_text("goal for multi-lane\n", encoding="utf-8")
+    uuids = {
+        ".": "11111111-0000-4000-8000-000000000001",
+        "src/PkgA": "22222222-0000-4000-8000-000000000002",
+        "src/PkgB": "33333333-0000-4000-8000-000000000003",
+    }
+    (lane / "binding.json").write_text(
+        json.dumps(
+            {
+                "v": 3,
+                "current": "src/PkgA",
+                "sessions": {
+                    ".": {
+                        "root_uuid": uuids["."],
+                        "provider": "opencode",
+                        "last_iteration": 1,
+                        "generations": [{"n": 1, "native_id": "ses_root", "provider": "opencode"}],
+                    },
+                    "src/PkgA": {
+                        "root_uuid": uuids["src/PkgA"],
+                        "provider": "claude",
+                        "last_iteration": 4,
+                        "generations": [
+                            {"n": 1, "native_id": "ses_a_old", "provider": "claude"},
+                            {"n": 2, "native_id": "ses_a_new", "provider": "claude"},
+                        ],
+                    },
+                    # A session that has not reported an id yet: a row, but no link.
+                    "src/PkgB": {
+                        "root_uuid": uuids["src/PkgB"],
+                        "provider": "opencode",
+                        "generations": [{"n": 1, "native_id": None, "provider": "opencode"}],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}/tasks/multi-lane")
+
+    assert page.status_code == 200, page.text
+    html = page.text
+    sessions = _section(html, "<h4>Sessions</h4>")
+    rows = re.findall(r"<tr[^>]*>.*?</tr>", sessions.split("<tbody>")[1], flags=re.S)
+    assert len(rows) == 3
+    root_row, a_row, b_row = rows
+    back = f"from=/ws/{ws_id}/tasks/multi-lane&amp;label=multi-lane"
+
+    # One row per cwd, in the binding's order; only the current one is marked.
+    assert "<code>.</code>" in root_row and "<code>src/PkgA</code>" in a_row
+    assert "<code>src/PkgB</code>" in b_row
+    assert 'aria-current="true"' in a_row and "current</span>" in a_row
+    for other in (root_row, b_row):
+        assert "aria-current" not in other and "current</span>" not in other
+    # Each row carries its own provider, newest generation and last turn.
+    assert re.search(r"<td>opencode</td>\s*<td>1</td>\s*<td>iteration 1</td>", root_row)
+    assert re.search(r"<td>claude</td>\s*<td>2</td>\s*<td>iteration 4</td>", a_row)
+    assert re.search(r"<td>opencode</td>\s*<td>1</td>\s*<td>—</td>", b_row)
+    # A transcript link per session that has an id: the newest generation's, in the viewer.
+    assert f'<a href="/chat/opencode/ses_root?{back}">transcript</a>' in root_row
+    assert f'<a href="/chat/claude_code/ses_a_new?{back}">transcript</a>' in a_row
+    assert "ses_a_old" not in sessions
+    assert "<a " not in b_row
+    # The page carries no session's root UUID.
+    assert not any(uuid in html for uuid in uuids.values())
+
+    # The Status table and the footer follow the current session (src/PkgA), not the root.
+    meta_start = html.index('<table class="task-meta">')
+    meta = html[meta_start : html.index("</table>", meta_start)]
+    assert re.search(r"<td>Provider</td>\s*<td>claude</td>", meta)
+    assert re.search(r"<td>Generation</td>\s*<td>2</td>", meta)
+    assert f'<a href="/chat/claude_code/ses_a_new?{back}">managed agent</a>' in html
+
+
+def test_task_page_lists_a_single_root_session(workspace: Path):
+    """A single-directory task has one row, the root, marked current."""
+    ws_id = _register_workspace(workspace)
+    _write_managed_lane(workspace, "solo-lane", native_id="ses_solo")
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}/tasks/solo-lane")
+
+    sessions = _section(page.text, "<h4>Sessions</h4>")
+    assert sessions.count("<code>") == 1 and "<code>.</code>" in sessions
+    assert 'aria-current="true"' in sessions
+    assert "/chat/opencode/ses_solo?" in sessions
 
 
 def test_task_page_managed_link_targets_the_live_session(workspace: Path):
@@ -1849,10 +2077,15 @@ def test_task_page_links_operator_and_generator_transcripts(workspace: Path):
     (lane / "binding.json").write_text(
         json.dumps(
             {
-                "v": 1,
-                "root_uuid": _MARKER_ROOT_UUID,
-                "provider": "opencode",
-                "generations": [{"n": 1, "native_id": "ses_managed"}],
+                "v": 3,
+                "current": ".",
+                "sessions": {
+                    ".": {
+                        "root_uuid": _MARKER_ROOT_UUID,
+                        "provider": "opencode",
+                        "generations": [{"n": 1, "native_id": "ses_managed"}],
+                    }
+                },
             }
         ),
         encoding="utf-8",
@@ -3996,10 +4229,15 @@ def test_search_results_fragment_interleaves_task_and_other_rows(
     (lane / "binding.json").write_text(
         json.dumps(
             {
-                "v": 1,
-                "root_uuid": _MARKER_ROOT_UUID,
-                "provider": "opencode",
-                "generations": [{"n": 1, "native_id": "ses_task"}],
+                "v": 3,
+                "current": ".",
+                "sessions": {
+                    ".": {
+                        "root_uuid": _MARKER_ROOT_UUID,
+                        "provider": "opencode",
+                        "generations": [{"n": 1, "native_id": "ses_task"}],
+                    }
+                },
             }
         ),
         encoding="utf-8",
@@ -4106,9 +4344,15 @@ def test_search_results_collapses_operator_chat_into_task_row(
     (lane / "binding.json").write_text(
         json.dumps(
             {
-                "v": 1,
-                "root_uuid": _MARKER_ROOT_UUID,
-                "generations": [{"n": 1, "native_id": "ses_managed"}],
+                "v": 3,
+                "current": ".",
+                "sessions": {
+                    ".": {
+                        "root_uuid": _MARKER_ROOT_UUID,
+                        "provider": "opencode",
+                        "generations": [{"n": 1, "native_id": "ses_managed"}],
+                    }
+                },
             }
         ),
         encoding="utf-8",
@@ -4223,7 +4467,17 @@ def test_search_results_recovers_workspace_dir_from_the_provider_store(
     )
     (lane / "binding.json").write_text(
         json.dumps(
-            {"v": 1, "root_uuid": _MARKER_ROOT_UUID, "generations": []}
+            {
+                "v": 3,
+                "current": ".",
+                "sessions": {
+                    ".": {
+                        "root_uuid": _MARKER_ROOT_UUID,
+                        "provider": "claude",
+                        "generations": [],
+                    }
+                },
+            }
         ),
         encoding="utf-8",
     )
@@ -4266,7 +4520,19 @@ def test_search_places_a_marker_hit_by_workspace_name_when_store_dir_is_gone(
         json.dumps({"slug": "named-lane", "status": "continue"}), encoding="utf-8"
     )
     (lane / "binding.json").write_text(
-        json.dumps({"v": 1, "root_uuid": _MARKER_ROOT_UUID, "generations": []}),
+        json.dumps(
+            {
+                "v": 3,
+                "current": ".",
+                "sessions": {
+                    ".": {
+                        "root_uuid": _MARKER_ROOT_UUID,
+                        "provider": "opencode",
+                        "generations": [],
+                    }
+                },
+            }
+        ),
         encoding="utf-8",
     )
     # No locator/database: store recovery cannot fill the dir, only the basename.
@@ -4371,6 +4637,217 @@ def test_search_unresolved_task_hit_is_dropped(monkeypatch, workspace: Path):
     assert "ses_orphan" not in resp.text
     assert "orphan body" not in resp.text
     assert "No sessions found." in resp.text
+
+
+# --- chat search across a task's sessions ------------------------------------------------
+
+
+def _cells(row: str) -> list[str]:
+    cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row, re.S)
+    assert len(cells) == 5  # prompt, workspace, status, provider, updated
+    return [c.strip() for c in cells]
+
+
+@pytest.mark.parametrize(
+    "hits",
+    [
+        pytest.param(("pkg",), id="package-session-only"),
+        pytest.param(("pkg", "root"), id="package-session-first"),
+        pytest.param(("root", "pkg"), id="root-session-first"),
+    ],
+)
+def test_homepage_search_resolves_a_package_cwd_session_to_its_lane(
+    monkeypatch, workspace: Path, hits
+):
+    """A task chat whose own directory is ``<ws>/src/PkgA`` (no workspace of its own)
+    becomes the task row linking to the lane; the Workspace column names the lane's
+    workspace; the two sessions of one task give one row, whichever hit comes first."""
+    ws_id = _register_workspace(workspace)
+    _write_two_session_lane(workspace)
+    pkg_dir = workspace / "src" / "PkgA"
+    pkg_dir.mkdir(parents=True)
+    all_hits = {
+        "pkg": (
+            _Ref("opencode:ses_pkg_1", mtime=500.0, project=str(pkg_dir)),
+            f"{_MARKER_PKG}\n## USER\npackage body\n",
+        ),
+        "root": (
+            _Ref("opencode:ses_root_2", mtime=400.0, project=str(workspace)),
+            f"{_MARKER}\n## USER\nroot body\n",
+        ),
+    }
+    # The first hit in the list is the newer one, so it supplies the row's metadata.
+    refs, transcripts = [], {}
+    for position, name in enumerate(hits):
+        ref, text = all_hits[name]
+        ref.mtime = 500.0 - 100.0 * position
+        refs.append(ref)
+        transcripts[ref.key] = text
+    _stub_chat_history(monkeypatch, refs, transcripts)
+
+    with _client() as client:
+        resp = client.get("/search/results", params={"q": ""})
+
+    assert resp.status_code == 200
+    html = resp.text
+    [row] = _data_rows(html)
+    assert row.count(f'data-href="/ws/{ws_id}/tasks/pkg-lane"') == 1
+    assert "goal for pkg-lane" in row
+    prompt, workspace_cell, status, provider, updated = _cells(row)
+    assert workspace_cell == f'<span title="{workspace.resolve()}">{workspace.name}</span>'
+    assert provider == "opencode"
+    assert datetime.fromtimestamp(500.0).strftime("%Y-%m-%d %H:%M") in updated
+    assert "package body" not in html and "root body" not in html
+
+
+@pytest.mark.parametrize("inner_claims", [True, False], ids=["inner-claims", "inner-does-not"])
+def test_the_walk_takes_the_deepest_claiming_workspace(
+    monkeypatch, workspace: Path, inner_claims: bool
+):
+    """The walk stops at the first ancestor whose lane index knows the chat. With a
+    workspace registered inside another, and both lanes knowing the marker, the inner one
+    wins; when the inner one does not know it, the walk goes on to the outer one."""
+    inner = workspace / "inner"
+    (inner / ".backseat" / "tasks").mkdir(parents=True)
+    outer_id = _register_workspace(workspace)
+    inner_id = _register_workspace(inner)
+    _write_two_session_lane(workspace, "outer-lane")
+    if inner_claims:
+        _write_two_session_lane(inner, "inner-lane")
+    else:
+        _write_two_session_lane(
+            inner,
+            "inner-lane",
+            root_uuid="aaaaaaaa-0000-4000-8000-00000000000a",
+            pkg_uuid="bbbbbbbb-0000-4000-8000-00000000000b",
+        )
+    pkg_dir = inner / "src" / "PkgA"
+    pkg_dir.mkdir(parents=True)
+    refs = [_Ref("opencode:ses_pkg_1", mtime=500.0, project=str(pkg_dir))]
+    transcripts = {"opencode:ses_pkg_1": f"{_MARKER_PKG}\n## USER\npackage body\n"}
+    if not inner_claims:
+        # The inner lane's native ids must not claim it either.
+        binding = inner / ".backseat" / "tasks" / "inner-lane" / "binding.json"
+        data = json.loads(binding.read_text(encoding="utf-8"))
+        for session in data["sessions"].values():
+            session["generations"] = []
+        binding.write_text(json.dumps(data), encoding="utf-8")
+    _stub_chat_history(monkeypatch, refs, transcripts)
+
+    with _client() as client:
+        resp = client.get("/search/results", params={"q": ""})
+
+    [row] = _data_rows(resp.text)
+    if inner_claims:
+        assert f'data-href="/ws/{inner_id}/tasks/inner-lane"' in row
+        assert _cells(row)[1] == f'<span title="{inner.resolve()}">inner</span>'
+    else:
+        assert f'data-href="/ws/{outer_id}/tasks/outer-lane"' in row
+        assert _cells(row)[1] == f'<span title="{workspace.resolve()}">{workspace.name}</span>'
+
+
+def test_the_walk_reads_no_unregistered_ancestor(
+    monkeypatch, workspace: Path, tmp_path_factory
+):
+    """A package chat under an unregistered directory that holds the lane is dropped,
+    as before, and no ``.backseat/tasks`` is read above the chat's own directory unless
+    that ancestor is a registered workspace."""
+    _register_workspace(workspace)
+    elsewhere = tmp_path_factory.mktemp("unregistered")
+    _write_two_session_lane(elsewhere)
+    pkg_dir = elsewhere / "src" / "PkgA"
+    pkg_dir.mkdir(parents=True)
+    refs = [
+        _Ref("opencode:ses_pkg_1", mtime=500.0, project=str(pkg_dir)),
+        _Ref("opencode:ses_plain", mtime=200.0),
+    ]
+    transcripts = {
+        "opencode:ses_pkg_1": f"{_MARKER_PKG}\n## USER\npackage body\n",
+        "opencode:ses_plain": "a plain chat",
+    }
+    _stub_chat_history(monkeypatch, refs, transcripts)
+    read: list[str] = []
+    real_index = chat_search_service._lane_index
+
+    def spy(workspace_dir: str):
+        read.append(workspace_dir)
+        return real_index(workspace_dir)
+
+    monkeypatch.setattr(chat_search_service, "_lane_index", spy)
+
+    with _client() as client:
+        resp = client.get("/search/results", params={"q": ""})
+
+    assert "package body" not in resp.text
+    assert "pkg-lane" not in resp.text
+    assert 'data-href="/chat/opencode/ses_plain"' in resp.text
+    # Only the chat's own directory, and the registered workspace above neither.
+    assert read == [str(pkg_dir.resolve())]
+
+
+def test_a_task_chat_in_an_unregistered_workspace_still_links_to_the_chat(
+    monkeypatch, workspace: Path, tmp_path_factory
+):
+    """Unchanged: a chat run directly in an unregistered directory that holds its lane
+    still resolves, with no ``/ws/`` id to link, so the row opens the chat and the
+    Workspace column reads N/A."""
+    _register_workspace(workspace)
+    elsewhere = tmp_path_factory.mktemp("unregistered")
+    _write_two_session_lane(elsewhere)
+    refs = [_Ref("opencode:ses_root_2", mtime=500.0, project=str(elsewhere))]
+    transcripts = {"opencode:ses_root_2": f"{_MARKER}\n## USER\nroot body\n"}
+    _stub_chat_history(monkeypatch, refs, transcripts)
+
+    with _client() as client:
+        resp = client.get("/search/results", params={"q": ""})
+
+    [row] = _data_rows(resp.text)
+    assert 'data-href="/chat/opencode/ses_root_2"' in row
+    assert "goal for pkg-lane" in row
+    assert _cells(row)[1] == "N/A"
+
+
+def test_search_rows_hold_only_the_v3_lane_beside_a_v2_one(monkeypatch, workspace: Path):
+    """In a workspace with a v2 lane and a v3 lane only the v3 lane's chats become
+    task rows; the v2 lane's chat is dropped like any chat with no lane; nothing raises."""
+    ws_id = _register_workspace(workspace)
+    _write_two_session_lane(workspace, "new-lane")
+    old_uuid = "22222222-aaaa-4bbb-8ccc-dddddddddddd"
+    old = workspace / ".backseat" / "tasks" / "old-lane"
+    old.mkdir(parents=True)
+    (old / "goal.md").write_text("goal for old-lane\n", encoding="utf-8")
+    (old / "state.json").write_text(
+        json.dumps({"slug": "old-lane", "status": "continue"}), encoding="utf-8"
+    )
+    (old / "binding.json").write_text(
+        json.dumps(
+            {
+                "v": 2,
+                "root_uuid": old_uuid,
+                "provider": "opencode",
+                "generations": [{"n": 1, "native_id": "ses_old"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    refs = [
+        _Ref("opencode:ses_root_2", mtime=500.0, project=str(workspace)),
+        _Ref("opencode:ses_old", mtime=400.0, project=str(workspace)),
+    ]
+    transcripts = {
+        "opencode:ses_root_2": f"{_MARKER}\n## USER\nnew body\n",
+        "opencode:ses_old": f"<meta>START SESSION {old_uuid} #1</meta>\n## USER\nold body\n",
+    }
+    _stub_chat_history(monkeypatch, refs, transcripts)
+
+    with _client() as client:
+        resp = client.get("/search/results", params={"q": ""})
+
+    assert resp.status_code == 200
+    [row] = _data_rows(resp.text)
+    assert f'data-href="/ws/{ws_id}/tasks/new-lane"' in row
+    assert "old-lane" not in resp.text and "ses_old" not in resp.text
+    assert "old body" not in resp.text
 
 
 def test_classification_reads_only_the_first_user_message():
@@ -5438,10 +5915,15 @@ def test_task_page_raw_link_opens_the_lane_directory(workspace: Path):
     (lane / "binding.json").write_text(
         json.dumps(
             {
-                "v": 1,
-                "root_uuid": "11111111-2222-3333-4444-555555555555",
-                "provider": "claude",
-                "generations": [{"n": 1, "native_id": "sess-raw"}],
+                "v": 3,
+                "current": ".",
+                "sessions": {
+                    ".": {
+                        "root_uuid": "11111111-2222-3333-4444-555555555555",
+                        "provider": "claude",
+                        "generations": [{"n": 1, "native_id": "sess-raw"}],
+                    }
+                },
             }
         ),
         encoding="utf-8",
@@ -5522,3 +6004,44 @@ def test_workspace_page_header_path_links_to_the_file_root(workspace: Path):
         listing = client.get(href)
         assert listing.status_code == 200
         assert f'href="{href}top.txt"' in listing.text
+
+
+def _write_planned_lane(workspace: Path, slug: str) -> Path:
+    """A lane that has planned and not started a turn: current "." and no sessions."""
+    lane = workspace / ".backseat" / "tasks" / slug
+    lane.mkdir(parents=True, exist_ok=True)
+    (lane / "goal.md").write_text(f"goal for {slug}\n", encoding="utf-8")
+    (lane / "binding.json").write_text(
+        json.dumps({"v": 3, "current": ".", "sessions": {}}), encoding="utf-8"
+    )
+    return lane
+
+
+def test_task_page_renders_a_lane_with_no_sessions_yet(workspace: Path):
+    """A planned lane has no session: the page renders with no Sessions table and no
+    managed-agent link, and the Generation row reads 1."""
+    ws_id = _register_workspace(workspace)
+    _write_planned_lane(workspace, "planned-lane")
+
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}/tasks/planned-lane")
+
+    assert page.status_code == 200, page.text
+    assert "Sessions" not in page.text
+    assert "managed agent" not in page.text
+    assert "older format" not in page.text
+    meta_start = page.text.index('<table class="task-meta">')
+    meta = page.text[meta_start : page.text.index("</table>", meta_start)]
+    assert re.search(r"<td>Generation</td>\s*<td>1</td>", meta)
+
+
+def test_lane_index_holds_nothing_for_a_lane_with_no_sessions(workspace: Path):
+    """Chat search finds a task through its sessions: a planned lane has none, so it adds
+    no key and raises nothing, and a lane with sessions beside it is still indexed."""
+    from backseat_harness.web.services.chat_search import _lane_index
+
+    _write_managed_lane(workspace, "live-lane", native_id="ses_live")
+    _write_planned_lane(workspace, "planned-lane")
+
+    lane = workspace / ".backseat" / "tasks" / "live-lane"
+    assert _lane_index(str(workspace)) == {_MARKER_ROOT_UUID: lane, "ses_live": lane}

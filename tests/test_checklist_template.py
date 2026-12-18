@@ -1,4 +1,4 @@
-"""The workspace checklist template drives the first plan call (docs 2-plan S8).
+"""The workspace checklist template drives the first plan call.
 
 Every test drives the real ``run_task`` with a stubbed operator. They assert on the
 operator prompt the stub captured and on ``checklist.json`` read back from disk,
@@ -142,7 +142,7 @@ def test_template_is_the_first_plan_checklist_on_a_fresh_lane(config):
     template_bytes = _write_template(config, TEMPLATE)
     operator = Operator([
         json.dumps({
-            "verdict": "continue", "next_prompt": "research it",
+            "verdict": "continue", "next": {"prompt": "research it"},
             "checklist_update": FIRST_VERDICT,
         }),
         _ask(),
@@ -217,7 +217,7 @@ def test_template_is_ignored_when_the_saved_checklist_has_steps(config):
     prompt = operator.prompts[0]
     assert "Saved step" in _checklist_section(prompt)
     assert not any(title in prompt for title in TITLES)
-    # Iteration is 0, so the new-task wording still applies (2d), now saying steps exist.
+    # Iteration is 0, so the new-task wording still applies, now saying steps exist.
     assert NEW_TASK in _flat(prompt)
     assert "already holds steps" in _flat(prompt)
     assert set(_saved(paths)["steps"]) == {"s1"}
@@ -241,7 +241,7 @@ def test_template_is_not_read_again_after_the_first_verdict(config, first):
     slug, paths = _lane(config)
     template_bytes = _write_template(config, TEMPLATE)
     if first == "continue":
-        replies = [json.dumps({"verdict": "continue", "next_prompt": "go"}), _ask()]
+        replies = [json.dumps({"verdict": "continue", "next": {"prompt": "go"}}), _ask()]
     else:
         replies = [_ask()]  # no checklist_update at all
     _run(config, slug, Operator(replies))

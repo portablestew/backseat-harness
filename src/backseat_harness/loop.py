@@ -19,6 +19,7 @@ fakes.
 from __future__ import annotations
 
 import copy
+import json
 import sys
 import time
 from collections.abc import Callable
@@ -29,6 +30,7 @@ from typing import Any
 from backseat_harness import capture as capture_mod
 from backseat_harness import checklist as checklist_mod
 from backseat_harness import compact as compact_mod
+from backseat_harness import cwd as cwd_mod
 from backseat_harness import history, logs, progress, storage
 from backseat_harness import marker as marker_mod
 from backseat_harness import operator as op
@@ -36,13 +38,14 @@ from backseat_harness.config import Config, TaskPaths
 from backseat_harness.models import (
     Binding,
     LedgerEntry,
+    Next,
+    Session,
     TaskResult,
     TaskState,
     TaskStatus,
     TurnOutcome,
     Verdict,
     VerdictKind,
-    next_generation,
 )
 from backseat_harness.providers import Provider, ProviderError, get_provider
 from backseat_harness.providers.base import SpawnSpec, TurnResult, agent_args
@@ -91,6 +94,49 @@ def _slot_complaint(bad: list[tuple[str, str]], config: Config) -> str:
         f'Your checklist_update set "model" to {bad_text}, {which} not a '
         f"configured slot. {valid_line} Re-send it with a valid \"model\" (or none)."
     )
+
+
+def _cwd_complaint(verdict: Verdict, binding: Binding, config: Config) -> str | None:
+    """The correction text for a verdict whose next turn has no usable cwd, or None.
+
+    Checks the resolved target, not only an explicit ``next.cwd``: when the
+    verdict sets none the next turn runs in the binding's current cwd, and that
+    directory can have gone away. Only a verdict that queues a turn is checked;
+    ``done`` and ``ask_human`` queue none, so a ``cwd`` in their ``next`` is
+    ignored. The text names the value as the operator wrote it.
+    """
+    if verdict.kind not in (VerdictKind.CONTINUE, VerdictKind.PROBLEM):
+        return None
+    root = config.workspace_root
+    raw = verdict.next.cwd if verdict.next is not None else None
+    how = (
+        'Set "next.cwd" to an existing directory inside the workspace root, '
+        'written relative to it ("." is the root).'
+    )
+    if raw is None:
+        try:
+            cwd_mod.resolve_cwd(root, binding.current_cwd)
+        except cwd_mod.CwdError as exc:
+            return (
+                'Your response left "next.cwd" unset, so the next turn would run in '
+                f"the current cwd {_show(binding.current_cwd)}, which cannot be used: "
+                f"{exc}. {how}"
+            )
+        return None
+    try:
+        cwd_mod.resolve_cwd(root, raw)
+    except cwd_mod.CwdError as exc:
+        return f'Your response set "next.cwd" to {_show(raw)}, which cannot be used: {exc}. {how}'
+    return None
+
+
+def _show(value: Any, limit: int = 200) -> str:
+    """``value`` as JSON text for a complaint, cut to ``limit`` characters."""
+    try:
+        text = json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = repr(value)
+    return text if len(text) <= limit else text[:limit] + "..."
 
 
 def _model_rejection_warning(
@@ -168,8 +214,9 @@ class SwitchDecision:
 
 
 def _switch_decision(binding: Binding, config: Config) -> SwitchDecision:
-    gen = binding.current
-    owner = binding.provider if gen is None else (gen.provider or binding.provider)
+    session = _cur(binding)
+    gen = session.current
+    owner = session.provider if gen is None else (gen.provider or session.provider)
     switching = gen is not None and bool(config.provider) and owner != config.provider
     return SwitchDecision(owner=owner, switching=switching, effective=config.provider or owner)
 
@@ -253,9 +300,7 @@ def run_task(
     # resumed lane that is the first thing the process does, and without this
     # line a run that stalls in it looks identical to one that never started.
     progress.debug_note(f"task {slug}: starting, provider {provider.name}")
-    binding = _refresh_size(
-        storage.load_binding(paths) or _new_binding(config.provider), provider
-    )
+    binding = _refresh_size(_load_binding(paths), provider)
     goal = storage.read_goal(paths)
     task_dir = paths.root.relative_to(config.workspace_root).as_posix()
     paths.docs.mkdir(parents=True, exist_ok=True)
@@ -267,7 +312,7 @@ def run_task(
     # operator prompt — carried here across turns, never persisted to disk.
     slot_residue: str | None = None
 
-    # The workspace checklist template (docs 2-plan S8). Loaded at most once per
+    # The workspace checklist template. Loaded at most once per
     # run, the first time the first plan call asks for it, so a missing file is
     # read once and a malformed one is warned about once. ``None`` once loaded
     # means "no usable template".
@@ -339,14 +384,21 @@ def run_task(
             # The steer command's append-only channel, read fresh on every call
             # so a remark recorded mid-run reaches the next review.
             owner_remarks=storage.read_owner_remarks(paths),
+            # The sessions the operator may target, and the one whose chat it is shown.
+            # `binding` here is the session that just ran: a verdict's cwd only becomes
+            # the current one when the next turn is selected, after this prompt is built.
+            sessions=_session_views(binding, task_dir),
+            current_cwd=binding.current_cwd,
+            reviewed=_reviewed_view(binding, task_dir, planning=outcome is None),
         )
         # One budget for every unusable reply, whatever made it unusable. An
-        # unparsable envelope and a bad model slot are the same failure to the
-        # loop -- the operator's answer was not usable -- so they draw on the
-        # same allowance, and each attempt names every complaint so far so a
-        # re-ask corrects rather than repeats. Each attempt yields at most one
-        # complaint (a verdict that did not parse has no checklist_update to
-        # check), so the suffix stays one or two sentences.
+        # unparsable envelope, a bad model slot and a bad cwd are the same
+        # failure to the loop -- the operator's answer was not usable -- so they
+        # draw on the same allowance, and each attempt names every complaint so
+        # far so a re-ask corrects rather than repeats. A verdict that did not
+        # parse has no checklist_update or cwd to check, so an attempt yields one
+        # complaint, or two when a parsed verdict has both a bad slot and a bad
+        # cwd.
         #
         # The re-ask re-uses the *same assembled prompt*: rebuilding from the
         # identical frozen inputs gives the identical text, and a checklist that
@@ -358,6 +410,7 @@ def run_task(
         attempts = 0
         verdict: Verdict | None = None
         bad: list[tuple[str, str]] = []
+        bad_cwd: str | None = None
         while True:
             attempts += 1
             prompt = op.build_prompt(inputs)
@@ -380,7 +433,7 @@ def run_task(
             # Restored before anything below can fail, so a log that cannot be
             # rewritten cannot leave an operator write on disk.
             touched = _restore_guarded(paths, guarded)
-            logs.redact_file(op_log, binding.root_uuid)
+            logs.redact_file(op_log, _all_uuids(binding))
             logs.set_current(None)
             if touched:
                 print(
@@ -430,9 +483,13 @@ def run_task(
                     )
             else:
                 bad = _bad_model_slots(verdict, config)
-                if not bad:
+                bad_cwd = _cwd_complaint(verdict, binding, config)
+                if not bad and bad_cwd is None:
                     break
-                complaints.append(("a bad model slot", _slot_complaint(bad, config)))
+                if bad:
+                    complaints.append(("a bad model slot", _slot_complaint(bad, config)))
+                if bad_cwd is not None:
+                    complaints.append(("a bad cwd", bad_cwd))
             if attempts >= budget:
                 break
             print(
@@ -442,6 +499,15 @@ def run_task(
             )
 
         residue: str | None = None
+        # A bad cwd on the last attempt leaves no verdict to keep: unlike a bad
+        # model slot, which is stripped, there is no safe directory to fall back
+        # to. It is the loop's own `problem`, and in the plan phase it counts as
+        # "no verdict" so no template step reaches the checklist.
+        if verdict is not None and bad_cwd is not None:
+            usable = "usable"
+            verdict = None
+        else:
+            usable = "parsable"
         plan_exhausted = verdict is None
         if verdict is None:
             # Every attempt failed to yield a verdict. Say so in the ledger
@@ -454,7 +520,7 @@ def run_task(
             verdict = Verdict(
                 kind=VerdictKind.PROBLEM,
                 notes=(
-                    f"operator produced no parsable verdict on {attempts} attempt(s) "
+                    f"operator produced no {usable} verdict on {attempts} attempt(s) "
                     f"({reasons})"
                 ),
             )
@@ -472,6 +538,10 @@ def run_task(
     started = time.monotonic()
     pending_prompt = first_prompt
     pending_reset = False
+    # The session key of the next turn: the binding's current cwd until a
+    # verdict names another. `run --prompt` skips the operator, so it starts
+    # from the current cwd, which is the root on a fresh lane.
+    pending_cwd = binding.current_cwd
     last_verdict: VerdictKind | None = None
     # Turns this run may still spend. Run-scoped like `started`, and deliberately
     # not state.iteration: that one counts the lane's whole life and names its
@@ -481,10 +551,16 @@ def run_task(
     # Consecutive PROBLEM verdicts that re-sent the prompt just sent (docs 2-plan
     # §6). Reset by any continue, and by a PROBLEM that changes the prompt.
     problem_repeats = 0
+    # Sessions (by cwd key) whose compaction was already put off a turn for an empty
+    # fork, so it happens once per session per run. In memory only: a new run
+    # starts again, and nothing about it is written to binding.json.
+    fork_waited: set[str] = set()
 
     # --- Plan phase: no prompt queued, so the operator drives first. ---
     if pending_prompt is None:
-        progress.iteration_start(state.iteration, state.generation, "plan")
+        progress.iteration_start(
+            state.iteration, _gen_n(binding), "plan", cwd=binding.current_cwd
+        )
         # Capture before the call, exactly as after a turn: on a resume the file
         # on disk predates whatever advanced the session since (a takeover, a
         # crash), and re-planning wants the same untruncated record reviewing
@@ -513,14 +589,16 @@ def run_task(
                 paths, state, binding, verdict, None,
                 phase="plan", owner_brief=owner_brief,
                 base=None if plan_exhausted else starting_checklist(),
+                workspace_root=config.workspace_root,
             )
-        _report(verdict)
+        _report(verdict, binding, config.workspace_root)
         last_verdict = verdict.kind
         terminal = _terminal(paths, state, verdict)
         if terminal is not None:
             return terminal
-        pending_prompt = verdict.next_prompt
-        pending_reset = verdict.reset_context
+        pending_prompt = _queued_prompt(verdict)
+        pending_reset = _queued_reset(verdict)
+        pending_cwd = _queued_cwd(verdict, binding, config.workspace_root)
 
     while True:
         # --- Budget guards (cheap, forward-only). ---
@@ -543,6 +621,24 @@ def run_task(
                 paths, state, TaskStatus.BLOCKED, last_verdict, "no prompt to send"
             )
 
+        # --- Which session this turn runs in. A directory that is gone
+        # ends the run blocked before anything moves: there is no fallback to the
+        # root, which the provider would accept silently and file the chat under.
+        try:
+            cwd_mod.absolute_cwd(config.workspace_root, pending_cwd)
+        except cwd_mod.CwdError as exc:
+            return _finish(
+                paths, state, TaskStatus.BLOCKED, last_verdict, _cwd_block_reason(pending_cwd, exc)
+            )
+        # Whether this turn runs in another cwd than the turn before it, for a
+        # capture that comes back empty (see _capture_transcript).
+        other_cwd = binding.current_cwd != pending_cwd
+        # Whether this turn starts a new chain, for the stuck-turn cap: the reset
+        # flag is consumed below.
+        turn_reset = pending_reset
+        binding = _select_session(binding, pending_cwd, config.provider)
+        _save_selection(paths, binding)
+
         # --- Provider in force for this turn's chat (D1, D2). Any chat that starts
         # under another CLI than the one held is spawned under that CLI, so the
         # reassignment lands before any state moves: a refused lookup ends the
@@ -559,22 +655,29 @@ def run_task(
 
         turns_this_run += 1
         state.iteration += 1
-        progress.iteration_start(state.iteration, state.generation, "review")
+        progress.iteration_start(
+            state.iteration, _gen_n(binding), "review", cwd=binding.current_cwd
+        )
+        binding = binding.with_session(
+            replace(_cur(binding), last_iteration=state.iteration)
+        )
 
         # --- Context decision (before spawn): resume, compact, or reset. ---
-        gen = binding.current
+        session = _cur(binding)
+        gen = session.current
         transcript_bytes = gen.transcript_bytes if gen else 0
-        resume_id = gen.native_id if gen else None
         prompt = pending_prompt
+        # What this turn's context decision has to tell the operator, and whether
+        # it puts the compaction off a turn instead of starting the new generation.
+        fork_notices: list[str] = []
+        put_off = False
 
         if pending_reset:
             # Operator abandoned the session chat: fresh session, no fork, no
             # resume -- only the marker and the next prompt.
             new_n = (gen.n + 1) if gen else 1
-            binding = next_generation(binding, new_n, decision.effective)
-            state.generation = new_n
-            resume_id = None
-            prompt = marker_mod.prepend_marker(binding.root_uuid, new_n, pending_prompt)
+            binding = _advance(binding, new_n, decision.effective)
+            prompt = marker_mod.prepend_marker(session.root_uuid, new_n, pending_prompt)
             pending_reset = False
         elif gen and (decision.switching or compact_mod.should_compact(transcript_bytes, config)):
             # A provider switch is a second cause of the same boundary. The cap
@@ -583,7 +686,11 @@ def run_task(
             if decision.switching or can_fork:
                 fork_text = ""
                 if decision.switching and can_fork:
-                    fork_text = _switch_fork(binding.root_uuid, decision.owner, provider_lookup)
+                    fork_text, fork_notice = _switch_fork(
+                        session.root_uuid, decision.owner, provider_lookup, session.cwd
+                    )
+                    if fork_notice:
+                        fork_notices.append(fork_notice)
                 elif can_fork:
                     # Rendered inside the step because this is the one fork whose
                     # text is large enough to matter (the ~1MB session that tripped
@@ -591,25 +698,55 @@ def run_task(
                     # header, so an untimed read here looks like a hung loop.
                     with progress.step(f"render compaction fork (gen {gen.n + 1})"):
                         fork_text = compact_mod.render_fork(
-                            binding.root_uuid, provider.history_provider
+                            session.root_uuid, provider.history_provider
                         )
-                # New generation: fresh session, marker with incremented #n.
-                binding = next_generation(binding, gen.n + 1, decision.effective)
-                state.generation = gen.n + 1
-                resume_id = None
-                origin = decision.owner if decision.switching else None
-                messages = compact_mod.build_compacted_prompt(
-                    fork_text, pending_prompt, origin=origin
-                )
-                prompt = "\n\n".join(messages)
-                prompt = marker_mod.prepend_marker(binding.root_uuid, state.generation, prompt)
+                    if not fork_text.strip():
+                        # The marker lookup missed: the session sat idle while other
+                        # sessions filled the store, so it is no longer the newest
+                        # match. A raised read never gets here: a HistoryError
+                        # propagates, and a read that gave up after its retries
+                        # returns the same empty text, so a store that cannot be
+                        # read still gets its size bound by the second turn below.
+                        if session.cwd in fork_waited:
+                            fork_notices.append(_empty_fork_notice(session.cwd, waited=True))
+                        elif gen.native_id:
+                            # Once per session per run, in memory only. The turn
+                            # resumes by id and the session is the newest match
+                            # again after it, so its next turn compacts with a fork.
+                            fork_waited.add(session.cwd)
+                            fork_notices.append(_empty_fork_notice(session.cwd, waited=False))
+                            put_off = True
+                        # With no id to resume there is nothing to wait for: the
+                        # compaction goes ahead without the fork, as before.
+                if not put_off:
+                    # New generation: fresh session, marker with incremented #n.
+                    binding = _advance(binding, gen.n + 1, decision.effective)
+                    origin = decision.owner if decision.switching else None
+                    # The fork is another chat's text, handed to a new one: any other
+                    # session's UUID it quotes would make this chat match that
+                    # session's marker search. Its own UUID is the marker below.
+                    fork_text = marker_mod.redact(fork_text, _other_uuids(binding))
+                    messages = compact_mod.build_compacted_prompt(
+                        fork_text, pending_prompt, origin=origin
+                    )
+                    prompt = "\n\n".join(messages)
+                    prompt = marker_mod.prepend_marker(session.root_uuid, gen.n + 1, prompt)
             # else: over budget on generations; proceed without compacting.
         elif gen is None:
             # First ever turn: apply the marker to establish identity.
-            binding = next_generation(binding, 1, decision.effective)
-            state.generation = 1
-            prompt = marker_mod.prepend_marker(binding.root_uuid, 1, pending_prompt)
+            binding = _advance(binding, 1, decision.effective)
+            prompt = marker_mod.prepend_marker(session.root_uuid, 1, pending_prompt)
 
+        # The directory and the id to resume come from one helper, off the session
+        # as the decision above left it, so no spawn pairs an id with a directory
+        # the id was not minted in.
+        try:
+            spawn_cwd, resume_id = _spawn_target(config, binding)
+        except cwd_mod.CwdError as exc:
+            return _finish(
+                paths, state, TaskStatus.BLOCKED, last_verdict,
+                _cwd_block_reason(_cur(binding).cwd, exc),
+            )
         # A provider that drops dead ids (see _record_native) can reach here with
         # no id to resume. Nothing above marked this prompt, so mark it now, or
         # the marker search can never bind the session the CLI starts.
@@ -619,12 +756,12 @@ def run_task(
             and resume_id is None
             and prompt == pending_prompt
         ):
-            prompt = marker_mod.prepend_marker(binding.root_uuid, gen.n, pending_prompt)
+            prompt = marker_mod.prepend_marker(session.root_uuid, gen.n, pending_prompt)
 
         # --- Provider switch notice (D6): on any turn whose new chat runs under a
         # different CLI than its owner's. Logged now, merged into this turn's review.
         switch_notice = (
-            _switch_notice(decision.owner, decision.effective, state.generation, provider)
+            _switch_notice(decision.owner, decision.effective, _gen_n(binding), provider)
             if decision.effective != decision.owner
             else None
         )
@@ -637,11 +774,15 @@ def run_task(
         )
         if switch_notice:
             slot_warning = f"{switch_notice}; {slot_warning}" if slot_warning else switch_notice
+        # The empty-fork notices go to stderr as they happen and ride this turn's review.
+        for notice in fork_notices:
+            print(f"[warn] task: {notice}", file=sys.stderr)
+            slot_warning = f"{slot_warning}; {notice}" if slot_warning else notice
         # --- Spawn + wait (turn end == process exit). ---
         turn_log = logs.call_log(paths, state.iteration, logs.ROLE_MANAGED)
         spec = SpawnSpec(
             prompt=prompt,
-            cwd=config.workspace_root,
+            cwd=spawn_cwd,
             resume_native_id=resume_id,
             timeout_s=config.turn_timeout_s,
             # Order is a documented contract (docs 2-plan E8): the owner's
@@ -660,7 +801,7 @@ def run_task(
             f"(timeout {config.turn_timeout_s}s, log {turn_log})"
         )
         result = managed_runner(provider, spec)
-        logs.redact_file(turn_log, binding.root_uuid)
+        logs.redact_file(turn_log, _all_uuids(binding))
         # The refusal that can be named exactly, caught where it happens. kiro
         # quotes the id back in its runError, so the binding that asked for it
         # can be quoted to the operator instead of the turn just ending as an
@@ -678,17 +819,28 @@ def run_task(
                 f"{slot_warning}; {rejection}" if slot_warning else rejection
             )
         with progress.step(f"record native session id (iter {state.iteration})"):
+            changed = _changed_id_warning(_cur(binding).cwd, resume_id, result)
             binding = _record_native(binding, result, provider)
+        if changed is not None:
+            # The id is adopted; the operator is told, because what it reads
+            # for this review may be the earlier chat. A first turn brings no id
+            # to resume, so a minted one is never reported here.
+            changed_text, changed_detail = changed
+            print(f"[warn] task: {changed_text} ({changed_detail})", file=sys.stderr)
+            slot_warning = f"{slot_warning}; {changed_text}" if slot_warning else changed_text
+        recorded = _cur(binding).current
         outcome = TurnOutcome(
             exit_code=result.exit_code,
             timed_out=result.timed_out,
             duration_s=result.duration_s,
             native_session_id=result.native_session_id,
-            transcript_bytes=binding.current.transcript_bytes if binding.current else 0,
+            transcript_bytes=recorded.transcript_bytes if recorded else 0,
         )
 
         # --- Capture the full session transcript for review. ---
-        transcript_file = _capture_transcript(paths, binding, provider, config.workspace_root)
+        transcript_file = _capture_transcript(
+            paths, binding, provider, config.workspace_root, other_cwd=other_cwd
+        )
 
         # --- Review: a fresh operator assesses the turn. ---
         # Any verdict-slot residue from the previous call rides this prompt
@@ -707,8 +859,9 @@ def run_task(
                 paths, state, binding, verdict, result,
                 phase="review",
                 model=_composed_model(spec.extra_args),
+                workspace_root=config.workspace_root,
             )
-        _report(verdict)
+        _report(verdict, binding, config.workspace_root)
         last_verdict = verdict.kind
 
         # --- Decide next action. ---
@@ -718,15 +871,25 @@ def run_task(
         # continue or problem: repeat with the next prompt (problem repeats
         # naturally). The fall-through above is unchanged and stays a parse-level
         # rule; the cap below bounds the loop, not the parse.
-        effective_prompt = verdict.next_prompt or pending_prompt
-        # A PROBLEM that re-sends the prompt just sent is the stuck shape: the
+        effective_prompt = _queued_prompt(verdict) or pending_prompt
+        next_cwd = _queued_cwd(verdict, binding, config.workspace_root)
+        next_reset = _queued_reset(verdict)
+        # A PROBLEM that asks for the very turn just run is the stuck shape: the
         # turn failed, the operator had nothing new to say, so the next turn is
-        # byte-identical. The null-next_prompt fall-through lands here too, by
-        # construction -- and so do the synthesized PROBLEMs for an unparseable
-        # verdict, which is the loop burning turns on one prompt. Any change to
-        # the effective prompt (or a continue) clears the count, so a genuinely
-        # iterating recovery is still bounded only by max_iterations.
-        if verdict.kind is VerdictKind.PROBLEM and effective_prompt == pending_prompt:
+        # the same one again. A turn is three values -- the prompt, the
+        # session key and whether it starts with a reset -- and the verdict's
+        # defaults are the turn just run: a null prompt is the prompt just sent,
+        # a null cwd the cwd just used, a null reset no reset. The null-next
+        # fall-through lands here too, by construction -- and so do the
+        # synthesized PROBLEMs for an unusable verdict, which is the loop burning
+        # turns on one prompt. Any change to the turn (or a continue) clears the
+        # count, so a retry in another cwd, or with a reset added, is not stuck
+        # and a genuinely iterating recovery is still bounded only by
+        # max_iterations.
+        same_turn = (effective_prompt, next_cwd, next_reset) == (
+            pending_prompt, _cur(binding).cwd, turn_reset,
+        )
+        if verdict.kind is VerdictKind.PROBLEM and same_turn:
             problem_repeats += 1
             if 0 < config.problem_repeat_cap and problem_repeats >= config.problem_repeat_cap:
                 return _finish(
@@ -736,7 +899,8 @@ def run_task(
         else:
             problem_repeats = 0
         pending_prompt = effective_prompt
-        pending_reset = verdict.reset_context
+        pending_reset = next_reset
+        pending_cwd = next_cwd
 
 
 def _default_binding(config: Config) -> tuple[str | None, str | None]:
@@ -976,6 +1140,8 @@ def _capture_transcript(
     binding: Binding,
     provider: Provider,
     workspace_root,
+    *,
+    other_cwd: bool = False,
 ) -> str | None:
     """Overwrite ``transcript.md`` with the session so far; return its rel path.
 
@@ -984,18 +1150,29 @@ def _capture_transcript(
     turn before anything is stored). Any failure is swallowed and returns None
     so an inspection artifact never takes down the run itself.
 
+    The file holds one session's chat, overwritten by each successful capture.
+    An empty or failed capture leaves it as it was, which is an older view of
+    the same chain when the turn ran in the cwd of the turn before it. When
+    ``other_cwd`` says it did not, the file is another cwd's chat, so it is
+    removed rather than left to be read as this turn's.
+
     Timed as one step: this renders the *complete* session, untruncated, so on a
     resumed lane it is one of the longest things the loop does while holding no
     provider call.
     """
-    try:
-        with progress.step("capture managed transcript"):
-            text = capture_mod.capture(
-                binding.root_uuid, provider.history_provider, binding.root_uuid
-            )
-    except Exception:  # noqa: BLE001 - capture is non-critical; never fail the loop
-        return None
+    session = binding.current_session
+    text = None
+    if session is not None:
+        try:
+            with progress.step("capture managed transcript"):
+                text = capture_mod.capture(
+                    session.root_uuid, provider.history_provider, _all_uuids(binding)
+                )
+        except Exception:  # noqa: BLE001 - capture is non-critical; never fail the loop
+            text = None
     if not text:
+        if other_cwd:
+            paths.transcript.unlink(missing_ok=True)
         return None
     path = paths.transcript
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1004,24 +1181,52 @@ def _capture_transcript(
 
 
 def _switch_fork(
-    root_uuid: str, owner: str, provider_lookup: Callable[[str], Provider]
-) -> str:
+    root_uuid: str, owner: str, provider_lookup: Callable[[str], Provider], cwd_key: str
+) -> tuple[str, str | None]:
     """Render the prior generation's fork from its owner's store (D4).
 
-    The store is named by the owner, never the new provider. An unreachable one
-    -- owner unregistered, or its history unreadable -- degrades to "" (a fresh
-    chat) with a warning rather than failing the run.
+    Returns ``(fork, notice)``. The store is named by the owner, never the new
+    provider. An unreachable one -- owner unregistered, or its history unreadable
+    -- degrades to ``""`` (a fresh chat) with a warning on stderr rather than
+    failing the run. A store that answers with nothing does the same and also
+    returns a ``notice`` for the operator's warning line, because the new chat
+    starts without the history and the operator can write a cold-start prompt.
     """
     try:
         with progress.step(f"render prior fork (from {owner})"):
-            return compact_mod.render_fork(root_uuid, provider_lookup(owner).history_provider)
+            fork = compact_mod.render_fork(root_uuid, provider_lookup(owner).history_provider)
     except (ProviderError, history.HistoryError) as exc:
         print(
             f"[warn] task: could not fork the prior session from {owner!r}; "
             f"starting a fresh chat without it ({exc})",
             file=sys.stderr,
         )
-        return ""
+        return "", None
+    if not fork.strip():
+        return "", (
+            f"the prior session's fork from {owner!r} came back empty for cwd {cwd_key!r}, "
+            "so the new chat starts without its history; the next prompt has to carry "
+            "what it needs"
+        )
+    return fork, None
+
+
+def _empty_fork_notice(cwd_key: str, *, waited: bool) -> str:
+    """The warning for a compaction whose fork came back empty.
+
+    ``waited`` is the second time for the session in this run: the compaction goes
+    ahead without a fork instead of being put off again.
+    """
+    if waited:
+        return (
+            f"compaction of cwd {cwd_key!r} found its fork empty again; compacting without "
+            "it, so the new generation starts without the earlier chat's history"
+        )
+    return (
+        f"compaction of cwd {cwd_key!r} is put off one turn: its fork came back empty (the "
+        "session is probably no longer the newest in the store), so this turn resumes the "
+        "session and its next turn compacts"
+    )
 
 
 def _operator_fork(binding: Binding, provider: Provider) -> str:
@@ -1033,11 +1238,12 @@ def _operator_fork(binding: Binding, provider: Provider) -> str:
     so it is one of the two reads that can hold a run quiet before a provider
     is even launched.
     """
-    if binding.current is None:
+    session = binding.current_session
+    if session is None or session.current is None:
         return ""
     with progress.step("render managed fork for operator"):
-        fork = compact_mod.render_fork(binding.root_uuid, provider.history_provider)
-    return marker_mod.redact(fork, binding.root_uuid)
+        fork = compact_mod.render_fork(session.root_uuid, provider.history_provider)
+    return marker_mod.redact(fork, _all_uuids(binding))
 
 
 def _persist(
@@ -1050,6 +1256,7 @@ def _persist(
     model: str | None = None,
     owner_brief: str | None = None,
     base: checklist_mod.Checklist | None = None,
+    workspace_root: Path | None = None,
 ) -> None:
     """Apply a verdict to disk. The harness is the only writer.
 
@@ -1070,6 +1277,12 @@ def _persist(
     ``base`` is the checklist the verdict merges onto. None, the default, is the
     one on disk. Only the plan phase passes one: the workspace template, which
     is not on disk yet.
+
+    The line's ``cwd`` is the session the reviewed turn ran in (the binding's
+    current one), and None for a plan line. The ``cwd`` inside its ``next`` is
+    the session key the verdict's value resolved to under ``workspace_root``,
+    so one directory is always written the same way; None when the
+    verdict set none.
     """
     current = base if base is not None else checklist_mod.load_checklist(paths.checklist)
     merged = checklist_mod.merge_update(current, verdict.checklist_update)
@@ -1080,14 +1293,14 @@ def _persist(
         paths,
         LedgerEntry(
             iteration=state.iteration,
-            generation=state.generation,
+            generation=_gen_n(binding),
             verdict=verdict.kind,
             exit_code=result.exit_code if result else 0,
             timed_out=result.timed_out if result else False,
             duration_s=result.duration_s if result else 0.0,
             notes=verdict.notes,
-            next_prompt=verdict.next_prompt,
-            reset_context=verdict.reset_context,
+            next=_keyed_next(verdict.next, workspace_root),
+            cwd=_cur(binding).cwd if phase == "review" else None,
             phase=phase,
             model=model,
             owner_brief=owner_brief,
@@ -1095,10 +1308,111 @@ def _persist(
     )
 
 
-def _report(verdict: Verdict) -> None:
-    """Echo the operator's note and queued prompt to stderr for a live watcher."""
+def _keyed_next(next_: Next | None, root: Path | None) -> Next | None:
+    """``next_`` with its cwd as the session key it resolves to, for the ledger.
+
+    A value that does not resolve (a terminal verdict's ignored ``cwd``, or no
+    root to resolve under) is recorded as the operator wrote it.
+    """
+    if next_ is None or next_.cwd is None or root is None:
+        return next_
+    try:
+        return replace(next_, cwd=cwd_mod.resolve_cwd(root, next_.cwd))
+    except cwd_mod.CwdError:
+        return next_
+
+
+def _queued_prompt(verdict: Verdict) -> str | None:
+    """The prompt the verdict queues; None when ``next`` or its prompt is null."""
+    return verdict.next.prompt if verdict.next is not None else None
+
+
+def _queued_reset(verdict: Verdict) -> bool:
+    """Whether the verdict asks for a fresh session; False when ``next`` is null."""
+    return verdict.next is not None and verdict.next.reset_context
+
+
+def _queued_cwd(verdict: Verdict, binding: Binding, root: Path) -> str:
+    """The session key the verdict's next turn runs in.
+
+    The key ``next.cwd`` resolves to when the verdict sets one; otherwise the
+    binding's current cwd, which is where the last turn ran. The loop checked the
+    value before it accepted the verdict, so a value that no longer resolves is
+    only a directory that changed since. It is returned as written, and the
+    check before the spawn blocks the run on it instead of replacing it.
+    """
+    raw = verdict.next.cwd if verdict.next is not None else None
+    if raw is None or not isinstance(raw, str):
+        return binding.current_cwd
+    try:
+        return cwd_mod.resolve_cwd(root, raw)
+    except cwd_mod.CwdError:
+        return raw
+
+
+def _cwd_block_reason(cwd: str, exc: cwd_mod.CwdError) -> str:
+    """The finish reason for a turn whose directory cannot be used."""
+    return f"cannot run the next turn: its cwd {cwd!r} cannot be used: {exc}"
+
+
+def _select_session(binding: Binding, cwd: str, provider: str) -> Binding:
+    """``binding`` with ``cwd``'s session current, created when it has none.
+
+    A new session has a new root UUID, the configured provider and no
+    generations: its first turn writes generation 1 and the marker.
+    """
+    session = binding.sessions.get(cwd)
+    if session is None:
+        session = Session(root_uuid=marker_mod.new_root_uuid(), provider=provider, cwd=cwd)
+    return replace(binding.with_session(session), current_cwd=cwd)
+
+
+def _save_selection(paths: TaskPaths, binding: Binding) -> None:
+    """Save the binding when the file does not yet name this turn's session.
+
+    ``takeover`` stops the lane and reads ``binding.json``, and ``status`` and
+    the web page read it at any time, so the file must name the session the turn
+    runs in before the spawn, not after the review. A run that dies in the turn
+    also leaves the new session's UUID on disk, so the retry reuses it and chat
+    search can still tie the stored chat to the lane. Nothing is written when the
+    file already has this session as current.
+    """
+    saved = storage.load_binding(paths)
+    if (
+        saved is not None
+        and saved.current_cwd == binding.current_cwd
+        and binding.current_cwd in saved.sessions
+    ):
+        return
+    storage.save_binding(paths, binding)
+
+
+def _spawn_target(config: Config, binding: Binding) -> tuple[Path, str | None]:
+    """The directory to spawn in and the native id to resume, for the current session.
+
+    The one source for both: a session is only ever spawned in its own
+    directory, so an id is only ever resumed where it was minted. The directory
+    is checked again here, so one that has gone away raises ``CwdError`` rather
+    than becoming the root.
+    """
+    session = _cur(binding)
+    gen = session.current
+    return cwd_mod.absolute_cwd(config.workspace_root, session.cwd), (
+        gen.native_id if gen else None
+    )
+
+
+def _report(verdict: Verdict, binding: Binding, root: Path) -> None:
+    """Echo the operator's note, next cwd and queued prompt to stderr for a live watcher.
+
+    The cwd is echoed only when the verdict sets one for a turn that will run: a
+    terminal verdict's value is ignored, so naming it would mislead.
+    """
     progress.operator_note(verdict.notes)
-    progress.next_prompt(verdict.next_prompt)
+    sets_cwd = verdict.next is not None and verdict.next.cwd is not None
+    if sets_cwd and verdict.kind in (VerdictKind.CONTINUE, VerdictKind.PROBLEM):
+        progress.next_cwd(_queued_cwd(verdict, binding, root))
+    progress.next_prompt(_queued_prompt(verdict))
 
 
 def _terminal(paths: TaskPaths, state: TaskState, verdict: Verdict) -> TaskResult | None:
@@ -1111,8 +1425,107 @@ def _terminal(paths: TaskPaths, state: TaskState, verdict: Verdict) -> TaskResul
     return None
 
 
-def _new_binding(provider: str) -> Binding:
-    return Binding(root_uuid=marker_mod.new_root_uuid(), provider=provider)
+def _load_binding(paths: TaskPaths) -> Binding:
+    """The saved binding, or an empty one.
+
+    A lane that has not started a managed turn has no sessions: ``current`` is the
+    root and the map is empty. A session is created by ``_select_session`` for the
+    cwd a turn is about to start in, and nowhere else, so ``binding.json`` never
+    lists a directory no turn was started in.
+
+    Raises ``BindingFormatError`` for a binding that is not v3 (models.py): the
+    error reaches the caller of ``run_task`` unchanged.
+    """
+    binding = storage.load_binding(paths)
+    return binding if binding is not None else Binding()
+
+
+def _gen_n(binding: Binding) -> int:
+    """The current session's newest generation number; 1 when it has none."""
+    session = binding.current_session
+    newest = session.current if session is not None else None
+    return newest.n if newest else 1
+
+
+def _cur(binding: Binding) -> Session:
+    """The session the next turn runs in.
+
+    Only valid once ``_select_session`` has run for the turn: a lane that has
+    started no turn has no session, and the readers that can run before that
+    (the plan phase and the run-start size refresh) use ``current_session``.
+    """
+    return binding.sessions[binding.current_cwd]
+
+
+def _session_view(session: Session, task_dir: str) -> op.SessionView:
+    """What the operator is told about one session: no UUID and no native id.
+
+    A chat that quotes a session's UUID matches that session's history search.
+    """
+    newest = session.current
+    return op.SessionView(
+        cwd=session.cwd,
+        provider=session.provider,
+        generation=newest.n if newest else None,
+        last_iteration=session.last_iteration,
+        task_dir=op.task_dir_from(task_dir, session.cwd),
+    )
+
+
+def _session_views(binding: Binding, task_dir: str) -> tuple[op.SessionView, ...]:
+    """One view per session, ordered by cwd."""
+    return tuple(
+        _session_view(binding.sessions[cwd], task_dir) for cwd in sorted(binding.sessions)
+    )
+
+
+def _reviewed_view(binding: Binding, task_dir: str, *, planning: bool) -> op.SessionView | None:
+    """The session whose chat the operator is shown, named in its headings.
+
+    After a turn it is the session that ran, which is ``_cur(binding)``: the
+    selection of the next turn has not happened yet. In a plan call it is the
+    current session, once it has a chat to show.
+    """
+    session = binding.current_session
+    if session is None or (planning and session.current is None):
+        return None
+    return _session_view(session, task_dir)
+
+
+def _all_uuids(binding: Binding) -> tuple[str, ...]:
+    """Every session's root UUID: what an agent's text and a log must not carry."""
+    return tuple(s.root_uuid for s in binding.sessions.values())
+
+
+def _other_uuids(binding: Binding) -> tuple[str, ...]:
+    """The root UUIDs of every session but the current one."""
+    return tuple(s.root_uuid for s in binding.sessions.values() if s.cwd != binding.current_cwd)
+
+
+def _advance(binding: Binding, n: int, provider: str) -> Binding:
+    """``binding`` with a fresh generation appended to the current session."""
+    return binding.with_session(_cur(binding).next_generation(n, provider))
+
+
+def _changed_id_warning(
+    cwd_key: str, resume_id: str | None, result: TurnResult
+) -> tuple[str, str] | None:
+    """The warning for a resumed turn that came back under another session id.
+
+    ``(text, detail)``: the text names the cwd and goes to the operator's warning
+    line and stderr; the detail names the two ids and goes to stderr only. None
+    when the turn did not resume an id (a first turn mints one, and that is not a
+    change), when the CLI reported no id (the stored one stays) or when it
+    reported the same one.
+    """
+    reported = result.native_session_id
+    if resume_id is None or not reported or reported == resume_id:
+        return None
+    text = (
+        f"the resumed turn in cwd {cwd_key!r} continued under a new session id, so "
+        "the transcript and fork shown here may be the earlier chat"
+    )
+    return text, f"resumed {resume_id}, the CLI reported {reported}"
 
 
 def _record_native(binding: Binding, result: TurnResult, provider: Provider) -> Binding:
@@ -1124,14 +1537,15 @@ def _record_native(binding: Binding, result: TurnResult, provider: Provider) -> 
     chance to report anything. Size always comes from history: opencode stores
     sessions in SQLite, so there is no file for us to stat.
     """
-    if not binding.generations:
+    session = _cur(binding)
+    if not session.generations:
         return binding
-    gens = list(binding.generations)
+    gens = list(session.generations)
     cur = gens[-1]
     native = result.native_session_id or cur.native_id
     size = cur.transcript_bytes
 
-    info = history.find_session(binding.root_uuid, provider.history_provider)
+    info = history.find_session(session.root_uuid, provider.history_provider)
     if info is not None:
         native = native or info.native_id
         size = info.size_bytes
@@ -1144,7 +1558,7 @@ def _record_native(binding: Binding, result: TurnResult, provider: Provider) -> 
         native = None
 
     gens[-1] = replace(cur, native_id=native, transcript_bytes=size, mtime=time.time())
-    return replace(binding, generations=gens)
+    return binding.with_session(replace(session, generations=gens))
 
 
 def _refresh_size(binding: Binding, provider: Provider) -> Binding:
@@ -1162,14 +1576,15 @@ def _refresh_size(binding: Binding, provider: Provider) -> Binding:
     recorded size standing, and a misconfigured ``history_provider`` still
     raises ``HistoryError`` rather than silently disabling compaction.
     """
-    if not binding.generations:
+    session = binding.current_session
+    if session is None or not session.generations:
         return binding
-    info = history.find_session(binding.root_uuid, provider.history_provider)
+    info = history.find_session(session.root_uuid, provider.history_provider)
     if info is None:
         return binding
-    gens = list(binding.generations)
+    gens = list(session.generations)
     gens[-1] = replace(gens[-1], transcript_bytes=info.size_bytes, mtime=time.time())
-    return replace(binding, generations=gens)
+    return binding.with_session(replace(session, generations=gens))
 
 
 def _finish(

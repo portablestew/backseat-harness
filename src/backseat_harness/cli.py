@@ -31,15 +31,17 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import psutil
 
 from backseat_harness import __version__, db, exitwatch, logs, manager, progress, spawn, storage
+from backseat_harness import cwd as cwd_mod
 from backseat_harness import platform as platform_mod
 from backseat_harness.config import Config, OperatorConfig, TaskPaths, is_task_lane, load_config
 from backseat_harness.daemon import Daemon
 from backseat_harness.loop import OperatorReply, run_task
-from backseat_harness.models import Binding, TaskStatus
+from backseat_harness.models import ROOT_CWD, Binding, BindingFormatError, TaskStatus
 from backseat_harness.operator import load_persona
 from backseat_harness.providers import get_provider
 from backseat_harness.providers.base import Provider, ProviderError, SpawnSpec, agent_args
@@ -327,7 +329,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def _managed_provider(config: Config, binding: Binding | None) -> Provider:
     """Resolve the managed provider, preferring an existing binding's own.
 
-    A binding records which CLI owns its session chain (``Binding.provider``),
+    A binding records which CLI owns its session chain (the current session's
+    ``provider``),
     and resuming that chain under a different CLI fails outright: an opencode
     ``ses_`` id means nothing to ``claude --resume``. So when a binding exists
     and this build still registers its provider, that provider wins -- config
@@ -335,12 +338,13 @@ def _managed_provider(config: Config, binding: Binding | None) -> Provider:
     left the registry, where falling back keeps the lane drivable and the
     warning names the mismatch.
     """
-    if binding is not None:
+    session = binding.current_session if binding is not None else None
+    if session is not None:
         try:
-            return get_provider(binding.provider)
+            return get_provider(session.provider)
         except ProviderError:
             print(
-                f"[warn] binding provider {binding.provider!r} is not registered; "
+                f"[warn] binding provider {session.provider!r} is not registered; "
                 f"using configured provider {config.provider!r}",
                 file=sys.stderr,
             )
@@ -398,7 +402,11 @@ def _cmd_run(args) -> int:
             _emit(args, {"slug": args.slug, "error": block}, block)
             return 2
 
-    provider = _managed_provider(config, storage.load_binding(paths))
+    try:
+        binding = storage.load_binding(paths)
+    except BindingFormatError as exc:
+        return _refuse_old_format(args, config, paths, str(exc))
+    provider = _managed_provider(config, binding)
     managed_runner = run_turn
     operator_invoker = _make_operator_invoker(config, config.operator)
 
@@ -427,6 +435,34 @@ def _cmd_run(args) -> int:
             storage.clear_run_request(paths)
     _emit(args, result.to_dict(), _result_line(result))
     return 0 if result.status.value in {"complete", "blocked"} else 1
+
+
+def _refuse_old_format(args, config: Config, paths: TaskPaths, message: str) -> int:
+    """Refuse a ``run`` on a lane whose binding is not v3, and mark a ``continue`` lane blocked.
+
+    The mark (``state.reason`` is the guard's message) takes a lane the daemon
+    would respawn out of its eligible set. A ``complete`` lane and a lane blocked
+    on a question are not respawned, so their ``state.json`` is left as it is:
+    the guard must not discard a finished status or an open question. The mark
+    is written under the lane's claim, taken without ``--interrupt``:
+    ``state.json`` belongs to the loop while a harness is live, so a live holder
+    means nothing is written and nothing is stopped. Either way the message is
+    printed and the exit is 2; ``binding.json`` is never touched and nothing is
+    spawned.
+    """
+    task_relpath = paths.root.relative_to(config.workspace_root).as_posix()
+    with db.open_db() as conn:
+        db.sweep_orphans(conn)
+    with contextlib.ExitStack() as stack:
+        refusal, _ = _claim_or_interrupt(stack, config, task_relpath, False)
+        if refusal is None:
+            state = storage.load_state(paths, args.slug)
+            if state.status is TaskStatus.CONTINUE:
+                state.status = TaskStatus.BLOCKED
+                state.reason = message
+                storage.save_state(paths, state)
+    _emit(args, {"slug": args.slug, "error": message}, message)
+    return 2
 
 
 def _stamp_run_request(paths: TaskPaths, brief: str | None, stopped: bool) -> None:
@@ -771,21 +807,55 @@ def _stop_lane(conn, workspace: Path, task_relpath: str) -> str | None:
     return f"lane {slug} still running after {grace:g}s; not taking over"
 
 
-def _takeover_target(config: Config, binding: Binding | None) -> tuple[Provider, str | None]:
-    """The provider and session a takeover hands the human.
+class TakeoverTarget(NamedTuple):
+    """What a takeover opens: one session's CLI, its id, and its own directory.
 
-    Walks back to the newest generation that captured a native id and opens that
-    id under the provider that generation ran under, so a session is never paired
-    with another CLI's id. A generation whose provider is no longer registered,
-    and a lane with no id anywhere, open a fresh session under the configured
-    provider; the unregistered case also warns. The resume that follows does not
-    use this pairing: it keeps ``_managed_provider``.
+    The three come from the same session, so no hand-off pairs an id with a
+    directory the id was not minted in.
     """
-    if binding is not None:
-        for gen in reversed(binding.generations):
+
+    provider: Provider
+    native_id: str | None
+    #: The session's key: its directory relative to the workspace root.
+    cwd_key: str
+    #: That directory, absolute and checked at the time of the call.
+    cwd: Path
+
+
+def _takeover_cwd(config: Config, binding: Binding | None) -> tuple[str, Path]:
+    """The current session's key and its absolute directory.
+
+    A lane with no binding yet has only the root. Raises ``CwdError`` when the
+    directory has gone away: the caller refuses and never opens the root instead,
+    which the provider would accept and file the chat under.
+    """
+    key = binding.current_cwd if binding is not None else ROOT_CWD
+    return key, cwd_mod.absolute_cwd(config.workspace_root, key)
+
+
+def _takeover_target(config: Config, binding: Binding | None) -> TakeoverTarget:
+    """The provider, session and directory a takeover hands the human.
+
+    The session is the binding's current one, the one the last managed turn ran
+    in. Walks back through it to the newest generation that captured a native id
+    and opens that id under the provider that generation ran under, so a session
+    is never paired with another CLI's id. A generation whose provider is no
+    longer registered, and a session with no id anywhere, open a fresh session
+    under the configured provider; the unregistered case also warns. Either way
+    the CLI starts in the session's own directory. The resume that follows does
+    not use this pairing: it keeps ``_managed_provider``.
+
+    Raises ``CwdError`` when the session's directory is gone.
+    """
+    cwd_key, cwd = _takeover_cwd(config, binding)
+    session = binding.current_session if binding is not None else None
+    if session is not None:
+        for gen in reversed(session.generations):
             if gen.native_id:
                 try:
-                    return get_provider(gen.provider or binding.provider), gen.native_id
+                    return TakeoverTarget(
+                        get_provider(gen.provider or session.provider), gen.native_id, cwd_key, cwd
+                    )
                 except ProviderError:
                     print(
                         f"[warn] takeover: generation {gen.n} ran under {gen.provider!r}, "
@@ -794,7 +864,15 @@ def _takeover_target(config: Config, binding: Binding | None) -> tuple[Provider,
                         file=sys.stderr,
                     )
                     break
-    return get_provider(config.provider), None
+    return TakeoverTarget(get_provider(config.provider), None, cwd_key, cwd)
+
+
+def _takeover_cwd_refusal(slug: str, key: str, exc: cwd_mod.CwdError, *, stopped: bool) -> str:
+    """The message for a takeover whose session directory cannot be used."""
+    msg = f"cannot take over {slug}: the current session's cwd {key!r} cannot be used: {exc}."
+    if stopped:
+        return f"{msg} The lane is already stopped; resume it with `run {slug}`."
+    return f"{msg} Nothing was stopped."
 
 
 def _cmd_takeover(args) -> int:
@@ -818,6 +896,26 @@ def _cmd_takeover(args) -> int:
     paths = config.task_paths(args.slug)
     if not paths.goal.exists():
         _emit(args, {"slug": args.slug, "error": "unknown task"}, f"No task '{args.slug}'")
+        return 2
+    # A format check ahead of everything that stops or claims the lane: a
+    # takeover refused for the binding's format stops nothing. The binding the
+    # handoff uses is loaded after the stop and the claim, below, because the live
+    # harness may have saved since; this one only feeds the two checks that run
+    # before anything is stopped.
+    try:
+        early = storage.load_binding(paths)
+    except BindingFormatError as exc:
+        _emit(args, {"slug": args.slug, "error": str(exc)}, str(exc))
+        return 2
+    # The session's directory, on the file as it is now: a lane whose session
+    # directory is gone is refused before it is stopped, and a lane at rest is
+    # left as it was. The same check runs again below on the binding actually used.
+    try:
+        _takeover_cwd(config, early)
+    except cwd_mod.CwdError as exc:
+        key = early.current_cwd if early is not None else ROOT_CWD
+        msg = _takeover_cwd_refusal(args.slug, key, exc, stopped=False)
+        _emit(args, {"slug": args.slug, "error": msg}, msg)
         return 2
     if paths.state.exists():
         state = storage.load_state(paths, args.slug)
@@ -846,11 +944,21 @@ def _cmd_takeover(args) -> int:
 
         binding = storage.load_binding(paths)
         provider = _managed_provider(config, binding)
-        handoff, native_id = _takeover_target(config, binding)
+        try:
+            target = _takeover_target(config, binding)
+        except cwd_mod.CwdError as exc:
+            # The lane is stopped by now, and the claim is released on the way out.
+            key = binding.current_cwd if binding is not None else ROOT_CWD
+            msg = _takeover_cwd_refusal(args.slug, key, exc, stopped=True)
+            _emit(args, {"slug": args.slug, "error": msg}, msg)
+            return 2
 
-        where = f"session {native_id}" if native_id else "a fresh session"
-        print(f"Handing you {handoff.name} ({where}). Advance it, then quit to resume.")
-        code = spawn.run_interactive(handoff, native_id, config.workspace_root)
+        where = f"session {target.native_id}" if target.native_id else "a fresh session"
+        print(
+            f"Handing you {target.provider.name} ({where}, cwd {target.cwd_key}). "
+            "Advance it, then quit to resume."
+        )
+        code = spawn.run_interactive(target.provider, target.native_id, target.cwd)
         if code != 0:
             _emit(
                 args,
@@ -938,6 +1046,24 @@ def _status_envelope(args) -> int:
     return code
 
 
+def _session_status(session) -> dict:
+    """One entry of ``status --format json``'s ``sessions`` list.
+
+    The newest generation's numbers, as the top-level ``generation``,
+    ``native_session_id`` and ``transcript_bytes`` give them for the current
+    session. A session that has not run a turn has no generation, so those three
+    read null, null and 0 here.
+    """
+    newest = session.current
+    return {
+        "cwd": session.cwd,
+        "provider": session.provider,
+        "generation": newest.n if newest else None,
+        "native_session_id": newest.native_id if newest else None,
+        "transcript_bytes": newest.transcript_bytes if newest else 0,
+    }
+
+
 def _cmd_status(args) -> int:
     if args.json or args.slug is None:
         return _status_envelope(args)
@@ -947,12 +1073,30 @@ def _cmd_status(args) -> int:
         _emit(args, {"slug": args.slug, "status": "unknown"}, f"No state for task '{args.slug}'")
         return 1
     state = storage.load_state(paths, args.slug)
-    binding = storage.load_binding(paths)
-    payload = state.to_dict()
-    if binding and binding.current:
-        payload["native_session_id"] = binding.current.native_id
-        payload["transcript_bytes"] = binding.current.transcript_bytes
-    line = f"{state.slug}: {state.status.value} | iter {state.iteration} | gen {state.generation}"
+    # Status stays usable on a lane whose binding is in an older format.
+    try:
+        binding = storage.load_binding(paths)
+        old_format = False
+    except BindingFormatError:
+        binding, old_format = None, True
+    session = binding.current_session if binding else None
+    gen_n = session.current.n if session and session.current else 1
+    payload = {}
+    for key, value in state.to_dict().items():
+        payload[key] = value
+        if key == "iteration":
+            payload["generation"] = gen_n
+    if session and session.current:
+        payload["native_session_id"] = session.current.native_id
+        payload["transcript_bytes"] = session.current.transcript_bytes
+    if binding is not None:
+        payload["cwd"] = binding.current_cwd
+        payload["sessions"] = [_session_status(s) for s in binding.sessions.values()]
+    line = f"{state.slug}: {state.status.value} | iter {state.iteration} | gen {gen_n}"
+    if binding is not None and binding.current_cwd != ROOT_CWD:
+        line += f" | cwd {binding.current_cwd}"
+    if old_format:
+        line += " | binding: older format (v2)"
     if state.reason:
         line += f" | {state.reason}"
     _emit(args, payload, line)

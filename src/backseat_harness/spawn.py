@@ -420,6 +420,10 @@ def run_with_timeout(
         proc = subprocess.Popen(
             cmd,
             cwd=str(cwd),
+            # Popen's cwd does not touch the child's PWD, which would be whatever the
+            # harness inherited. A session is bound to the directory it was created in, and a CLI
+            # that reads PWD must see the directory it was started in.
+            env={**os.environ, "PWD": str(cwd)},
             stdin=subprocess.PIPE,
             text=True,
             encoding="utf-8",
@@ -573,7 +577,9 @@ def run_interactive(provider: Provider, native_session_id: str | None, cwd) -> i
     process exit code.
     """
     cmd = resolve_argv(provider.interactive_command(native_session_id))
-    return subprocess.run(cmd, cwd=str(cwd)).returncode
+    # Same PWD rule as run_with_timeout: subprocess's cwd leaves the child's PWD as
+    # inherited, and a session is opened in its own directory.
+    return subprocess.run(cmd, cwd=str(cwd), env={**os.environ, "PWD": str(cwd)}).returncode
 
 
 def _as_text(data: object) -> str:

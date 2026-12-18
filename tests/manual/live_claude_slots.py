@@ -173,7 +173,7 @@ def _scripted_operator(calls: list[int]):
                 {
                     "verdict": "continue",
                     "notes": "turn 1 done on slot A; switching the step to slot B",
-                    "next_prompt": SECOND_PROMPT,
+                    "next": {"prompt": SECOND_PROMPT},
                     "checklist_update": {
                         "steps": {"s1": {"status": "active", "model": "b"}}
                     },

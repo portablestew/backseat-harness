@@ -123,8 +123,8 @@ def test_takeover_opens_session_then_resumes(tmp_path, monkeypatch):
     paths.root.mkdir(parents=True)
     paths.goal.write_text("Goal\n", encoding="utf-8")
     # A prior run left a paused task bound to a native session.
-    binding = Binding(root_uuid="root-1", provider="opencode")
-    binding.generations.append(Generation(n=1, native_id="ses_live"))
+    binding = Binding.root_only(root_uuid="root-1", provider="opencode")
+    binding.current_session.generations.append(Generation(n=1, native_id="ses_live"))
     storage.save_binding(paths, binding)
 
     seen = {}
@@ -181,8 +181,8 @@ def test_takeover_prefers_binding_provider_over_config(tmp_path, monkeypatch):
     paths = config.task_paths("t")
     paths.root.mkdir(parents=True)
     paths.goal.write_text("Goal\n", encoding="utf-8")
-    binding = Binding(root_uuid="root-1", provider="opencode")
-    binding.generations.append(Generation(n=1, native_id="ses_live"))
+    binding = Binding.root_only(root_uuid="root-1", provider="opencode")
+    binding.current_session.generations.append(Generation(n=1, native_id="ses_live"))
     storage.save_binding(paths, binding)
 
     seen = {}
@@ -224,8 +224,8 @@ def test_takeover_falls_back_when_binding_provider_unregistered(
     paths = config.task_paths("t")
     paths.root.mkdir(parents=True)
     paths.goal.write_text("Goal\n", encoding="utf-8")
-    binding = Binding(root_uuid="root-1", provider="ghost")
-    binding.generations.append(Generation(n=1, native_id="ses_dead"))
+    binding = Binding.root_only(root_uuid="root-1", provider="ghost")
+    binding.current_session.generations.append(Generation(n=1, native_id="ses_dead"))
     storage.save_binding(paths, binding)
 
     seen = {}
@@ -1224,7 +1224,7 @@ def test_run_prefers_binding_provider_over_config(tmp_path, monkeypatch):
     config = load_config(ws)
     paths = config.task_paths("t")
     paths.root.mkdir(parents=True)
-    storage.save_binding(paths, Binding(root_uuid="root-1", provider="opencode"))
+    storage.save_binding(paths, Binding.root_only(root_uuid="root-1", provider="opencode"))
 
     seen = {}
     monkeypatch.setattr(cli, "_make_operator_invoker", lambda c, s: lambda p: "")
@@ -2132,7 +2132,7 @@ def test_takeover_writes_no_run_journal(tmp_path, monkeypatch):
 # --- status --json envelope (2-plan §3 QA items; OP-D1..D5) ----------------
 
 
-def _seed_lane(tmp_path, slug, status, *, iteration=3, generation=2, reason=""):
+def _seed_lane(tmp_path, slug, status, *, iteration=3, reason=""):
     """A lane with a state.json, written directly so no `init` stdout needs flushing."""
     from backseat_harness import storage
     from backseat_harness.models import TaskState
@@ -2143,7 +2143,7 @@ def _seed_lane(tmp_path, slug, status, *, iteration=3, generation=2, reason=""):
     storage.save_state(
         paths,
         TaskState(
-            slug=slug, status=status, iteration=iteration, generation=generation, reason=reason
+            slug=slug, status=status, iteration=iteration, reason=reason
         ),
     )
     return paths
@@ -2165,13 +2165,13 @@ def test_status_text_line_without_reason_is_unchanged(tmp_path, capsys):
     """A continue lane keeps the reason-free text line; state seeded explicitly (Q2)."""
     from backseat_harness.models import TaskStatus
 
-    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3, generation=2)
+    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3)
 
     rc = main(["-C", str(tmp_path), "status", "demo"])
 
     out, err = capsys.readouterr()
     assert rc == 0
-    assert out == "demo: continue | iter 3 | gen 2\n"
+    assert out == "demo: continue | iter 3 | gen 1\n"
     assert err == ""
 
 
@@ -2245,7 +2245,7 @@ def test_status_json_single_slug_envelope(tmp_path, capsys):
 
     from backseat_harness.models import TaskStatus
 
-    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3, generation=2)
+    _seed_lane(tmp_path, "demo", TaskStatus.CONTINUE, iteration=3)
 
     rc = main(["-C", str(tmp_path), "status", "demo", "--json"])
 
@@ -2299,7 +2299,10 @@ def test_status_json_unknown_slug_envelope_stdout_diagnostic_stderr(tmp_path, ca
 
 
 def test_format_json_payload_unchanged_with_binding(tmp_path, capsys):
-    """--format json without --json keeps today's payload plus the binding fields (Q9, OP-D2)."""
+    """--format json without --json keeps today's payload plus the binding fields.
+
+    ``cwd`` and ``sessions`` come after them; every earlier key and value is as before.
+    """
     import json
 
     from backseat_harness import storage
@@ -2308,7 +2311,7 @@ def test_format_json_payload_unchanged_with_binding(tmp_path, capsys):
     paths = _seed_lane(tmp_path, "b", TaskStatus.CONTINUE, iteration=1)
     storage.save_binding(
         paths,
-        Binding(
+        Binding.root_only(
             root_uuid="uuid-x",
             provider="fake",
             generations=[Generation(n=1, native_id="sess-99", transcript_bytes=1234)],
@@ -2322,18 +2325,59 @@ def test_format_json_payload_unchanged_with_binding(tmp_path, capsys):
     assert rc == 0
     assert err == ""
     assert payload == {
-        "v": 2,
+        "v": 3,
         "slug": "b",
         "status": "continue",
         "iteration": 1,
-        "generation": 2,
+        "generation": 1,
         "updated_at": payload["updated_at"],
         "reason": "",
         "native_session_id": "sess-99",
         "transcript_bytes": 1234,
+        "cwd": ".",
+        "sessions": [
+            {
+                "cwd": ".",
+                "provider": "fake",
+                "generation": 1,
+                "native_session_id": "sess-99",
+                "transcript_bytes": 1234,
+            }
+        ],
     }
     assert "generated_at" not in payload
     assert "tasks" not in payload
+
+
+def test_status_generation_comes_from_the_current_session(tmp_path, capsys):
+    """`generation` is the current session's newest ``n``; 1 with no binding or no generation."""
+    import json
+
+    from backseat_harness import storage
+    from backseat_harness.models import Binding, Generation, TaskStatus
+
+    two = _seed_lane(tmp_path, "two", TaskStatus.CONTINUE)
+    storage.save_binding(
+        two,
+        Binding.root_only(
+            "uuid-x", "fake", [Generation(n=1, native_id="a"), Generation(n=2, native_id="b")]
+        ),
+    )
+    _seed_lane(tmp_path, "none", TaskStatus.CONTINUE)
+    empty = _seed_lane(tmp_path, "empty", TaskStatus.CONTINUE)
+    storage.save_binding(empty, Binding.root_only("uuid-y", "fake"))
+
+    for slug, expected in [("two", 2), ("none", 1), ("empty", 1)]:
+        rc = main(["--format", "json", "-C", str(tmp_path), "status", slug])
+        payload = json.loads(capsys.readouterr().out)
+        assert rc == 0
+        assert payload["generation"] == expected, slug
+        rc = main(["-C", str(tmp_path), "status", slug])
+        assert capsys.readouterr().out == f"{slug}: continue | iter 3 | gen {expected}\n"
+
+    rc = main(["--format", "json", "-C", str(tmp_path), "status", "two"])
+    keys = list(json.loads(capsys.readouterr().out))
+    assert keys[:6] == ["v", "slug", "status", "iteration", "generation", "updated_at"]
 
 
 def test_format_json_payload_unchanged_without_binding(tmp_path, capsys):
@@ -2519,3 +2563,502 @@ def test_status_json_omits_never_run_lanes(tmp_path, capsys):
     out, err = capsys.readouterr()
     assert rc == 0
     assert [task["slug"] for task in json.loads(out)["tasks"]] == ["run"]
+
+
+# --- an old-format binding.json (binding v3: one clear refusal, no migration) ---
+
+_OLD_BINDING = {
+    "v": 2,
+    "root_uuid": "root-1",
+    "provider": "fake",
+    "generations": [
+        {"n": 1, "native_id": "ses_old", "transcript_bytes": 10, "mtime": 0.0, "provider": "fake"}
+    ],
+}
+
+
+def _old_format_lane(tmp_path, slug="t", status=None, reason=""):
+    """A lane (``continue`` unless ``status`` says otherwise) whose binding.json is in
+    the v2 shape; returns (paths, bytes)."""
+    from backseat_harness.models import TaskStatus
+
+    paths = _seed_lane(
+        tmp_path, slug, status or TaskStatus.CONTINUE, iteration=3, reason=reason
+    )
+    paths.binding.write_text(json.dumps(_OLD_BINDING, indent=2) + "\n", encoding="utf-8")
+    return paths, paths.binding.read_bytes()
+
+
+def _no_spawn(monkeypatch):
+    """Make any managed turn, or loop start, a test failure."""
+    import backseat_harness.cli as cli
+
+    def boom(*args, **kwargs):  # pragma: no cover - must not be called
+        raise AssertionError("nothing may be spawned for an old-format binding")
+
+    monkeypatch.setattr(cli, "run_task", boom)
+    monkeypatch.setattr(cli, "run_turn", boom)
+
+
+def test_run_marks_an_old_format_lane_blocked(tmp_path, monkeypatch, capsys):
+    from backseat_harness import daemon, storage
+    from backseat_harness.models import OLD_FORMAT_MESSAGE, TaskStatus
+
+    paths, binding_bytes = _old_format_lane(tmp_path)
+    _seat(monkeypatch, {os.getpid(): 5000.0}, [])
+    _no_spawn(monkeypatch)
+
+    rc = main(["-C", str(tmp_path), "run", "t"])
+
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert OLD_FORMAT_MESSAGE in out
+    assert "older format" in out and "previous" in out
+    assert "Traceback" not in out + err
+    assert paths.binding.read_bytes() == binding_bytes
+    state = storage.load_state(paths, "t")
+    assert state.status is TaskStatus.BLOCKED
+    assert state.reason == OLD_FORMAT_MESSAGE
+    assert daemon._lane_stamp(paths.root) is None
+    with db.open_db() as conn:
+        assert db.get_task(conn, tmp_path, ".backseat/tasks/t") is None
+
+    # A bare run on the marked lane stops at the resume check and quotes the reason.
+    rc = main(["-C", str(tmp_path), "run", "t"])
+    assert rc == 2
+    assert OLD_FORMAT_MESSAGE in capsys.readouterr().out
+    assert paths.binding.read_bytes() == binding_bytes
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        ("complete", "all steps accepted"),
+        ("blocked", "D1: keep the shared budget, or split it?"),
+    ],
+    ids=["complete", "question"],
+)
+def test_run_with_a_brief_keeps_a_finished_or_question_blocked_old_format_lane(
+    tmp_path, monkeypatch, capsys, status, reason
+):
+    """The guard marks only a ``continue`` lane, the one the daemon would respawn.
+
+    A ``complete`` lane and a lane blocked on an ``ask_human`` question are not
+    respawned, so the refusal prints its message and leaves state.json byte for
+    byte as it was: the finished status and the open question both survive.
+    """
+    from backseat_harness import daemon
+    from backseat_harness.models import OLD_FORMAT_MESSAGE, TaskStatus
+
+    paths, binding_bytes = _old_format_lane(
+        tmp_path, status=TaskStatus(status), reason=reason
+    )
+    state_bytes = paths.state.read_bytes()
+    _seat(monkeypatch, {os.getpid(): 5000.0}, [])
+    _no_spawn(monkeypatch)
+
+    rc = main(["-C", str(tmp_path), "run", "t", "carry on from where it stopped"])
+
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert OLD_FORMAT_MESSAGE in out
+    assert "Traceback" not in out + err
+    assert paths.state.read_bytes() == state_bytes
+    assert paths.binding.read_bytes() == binding_bytes
+    assert daemon._lane_stamp(paths.root) is None
+    with db.open_db() as conn:
+        assert db.get_task(conn, tmp_path, ".backseat/tasks/t") is None
+
+
+@pytest.mark.parametrize("flags", [[], ["--interrupt"]], ids=["plain", "interrupt"])
+def test_run_leaves_a_live_old_format_lane_alone(tmp_path, monkeypatch, capsys, flags):
+    from backseat_harness.models import OLD_FORMAT_MESSAGE
+
+    paths, binding_bytes = _old_format_lane(tmp_path)
+    with db.open_db() as conn:
+        db.claim_task(conn, tmp_path, ".backseat/tasks/t", 101, 1000.0)
+    state_bytes = paths.state.read_bytes()
+    events: list[str] = []
+    _seat(monkeypatch, {101: 1000.0, os.getpid(): 5000.0}, events)
+    _no_spawn(monkeypatch)
+
+    rc = main(["-C", str(tmp_path), "run", "t", *flags])
+
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert OLD_FORMAT_MESSAGE in out
+    assert "Traceback" not in out + err
+    assert paths.state.read_bytes() == state_bytes
+    assert paths.binding.read_bytes() == binding_bytes
+    assert events == []  # the holder is not signalled, with or without --interrupt
+    with db.open_db() as conn:
+        assert db.get_task(conn, tmp_path, ".backseat/tasks/t")["harness_pid"] == 101
+
+
+def test_takeover_refuses_an_old_format_binding_and_stops_nothing(
+    tmp_path, monkeypatch, capsys
+):
+    from backseat_harness.models import OLD_FORMAT_MESSAGE
+
+    paths, binding_bytes = _old_format_lane(tmp_path)
+    with db.open_db() as conn:
+        db.claim_task(conn, tmp_path, ".backseat/tasks/t", 101, 1000.0)
+        db.record_provider(conn, tmp_path, ".backseat/tasks/t", [201], [2001.0])
+    events: list[str] = []
+    _seat(monkeypatch, {101: 1000.0, 201: 2001.0, os.getpid(): 5000.0}, events)
+    _no_spawn(monkeypatch)
+
+    def no_handover(provider, native_id, cwd):  # pragma: no cover - must not run
+        raise AssertionError("run_interactive must not be called")
+
+    monkeypatch.setattr(spawn, "run_interactive", no_handover)
+
+    rc = main(["-C", str(tmp_path), "takeover", "t"])
+
+    out, err = capsys.readouterr()
+    assert rc == 2
+    assert OLD_FORMAT_MESSAGE in out
+    assert "Traceback" not in out + err
+    assert events == []  # the lane's live harness and provider are not signalled
+    assert paths.binding.read_bytes() == binding_bytes
+    with db.open_db() as conn:
+        assert db.get_task(conn, tmp_path, ".backseat/tasks/t")["harness_pid"] == 101
+
+
+def test_status_names_an_old_format_binding(tmp_path, capsys):
+    _old_format_lane(tmp_path, slug="demo")
+
+    rc = main(["-C", str(tmp_path), "status", "demo"])
+
+    out, err = capsys.readouterr()
+    assert rc == 0
+    assert out == "demo: continue | iter 3 | gen 1 | binding: older format (v2)\n"
+    assert err == ""
+
+    rc = main(["-C", str(tmp_path), "status", "demo", "--json"])
+    envelope = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert list(envelope) == ["generated_at", "tasks"]
+    assert [t["slug"] for t in envelope["tasks"]] == ["demo"]
+
+
+# --- takeover opens the session in its own cwd -------------------------------------------
+
+PKG_A = "src/PkgA"
+PKG_B = "src/PkgB"
+
+
+def _session_lane(tmp_path, *, current, ids, dirs=(PKG_A, PKG_B), slug="a"):
+    """Lane ``slug`` with one session per ``ids`` key (cwd -> native id, or None for no
+    generation yet), ``current`` the key of the last turn's session. The directories exist."""
+    from backseat_harness import storage
+    from backseat_harness.models import Binding, Generation, Session
+
+    assert main(["-C", str(tmp_path), "init", slug, "Goal"]) == 0
+    for key in dirs:
+        (tmp_path / key).mkdir(parents=True, exist_ok=True)
+    sessions = {
+        key: Session(
+            root_uuid=f"{i:08d}-0000-4000-8000-000000000000",
+            provider="opencode",
+            cwd=key,
+            generations=(
+                [Generation(n=1, native_id=native, provider="opencode")] if native else []
+            ),
+        )
+        for i, (key, native) in enumerate(ids.items(), start=1)
+    }
+    paths = load_config(tmp_path).task_paths(slug)
+    storage.save_binding(paths, Binding(sessions=sessions, current_cwd=current))
+    return paths
+
+
+def _record_handoffs(monkeypatch):
+    seen: list[tuple] = []
+
+    def fake_run_interactive(provider, native_id, cwd):
+        seen.append((provider.name, native_id, cwd))
+        return 0
+
+    monkeypatch.setattr(spawn, "run_interactive", fake_run_interactive)
+    return seen
+
+
+@pytest.mark.parametrize(
+    ("current", "native_id"), [(".", "ses_root"), (PKG_A, "ses_a"), (PKG_B, "ses_b")]
+)
+def test_takeover_opens_the_current_session_in_its_own_cwd(
+    tmp_path, monkeypatch, capsys, current, native_id
+):
+    """The id and the directory come from the same session: B's id is never opened in A's
+    directory or at the root, which is where the provider would file it."""
+    _session_lane(
+        tmp_path, current=current, ids={".": "ses_root", PKG_A: "ses_a", PKG_B: "ses_b"}
+    )
+    seen = _record_handoffs(monkeypatch)
+
+    assert main(["-C", str(tmp_path), "takeover", "a", "--no-resume"]) == 0
+
+    [(provider, opened, cwd)] = seen
+    assert (provider, opened) == ("opencode", native_id)
+    assert cwd == (tmp_path / current).resolve()
+    assert f"Handing you opencode (session {native_id}, cwd {current})." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("shape", ["no generation", "no session"])
+def test_takeover_without_an_id_opens_a_fresh_session_in_the_sessions_cwd(
+    tmp_path, monkeypatch, capsys, shape
+):
+    """``current`` can name a session whose first turn has not run (saved before its spawn), or
+    a cwd with no session yet. Either way: no id, and that directory, not the root."""
+    ids = {".": "ses_root", PKG_B: None} if shape == "no generation" else {".": "ses_root"}
+    _session_lane(tmp_path, current=PKG_B, ids=ids)
+    seen = _record_handoffs(monkeypatch)
+
+    assert main(["-C", str(tmp_path), "takeover", "a", "--no-resume"]) == 0
+
+    assert seen == [("opencode", None, (tmp_path / PKG_B).resolve())]
+    assert "Handing you opencode (a fresh session, cwd src/PkgB)." in capsys.readouterr().out
+
+
+def test_takeover_of_a_lane_with_no_binding_opens_the_root(tmp_path, monkeypatch, capsys):
+    assert main(["-C", str(tmp_path), "init", "a", "Goal"]) == 0
+    seen = _record_handoffs(monkeypatch)
+
+    assert main(["-C", str(tmp_path), "takeover", "a", "--no-resume"]) == 0
+
+    assert seen == [("opencode", None, tmp_path.resolve())]
+    assert "Handing you opencode (a fresh session, cwd .)." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("gone", ["removed", "a file", "leaves the root"])
+def test_takeover_with_an_unusable_cwd_exits_2_and_never_opens_the_root(
+    tmp_path, monkeypatch, capsys, gone
+):
+    key = PKG_B
+    paths = _session_lane(tmp_path, current=key, ids={".": "ses_root", key: "ses_b"})
+    if gone == "removed":
+        (tmp_path / key).rmdir()
+    elif gone == "a file":
+        (tmp_path / key).rmdir()
+        (tmp_path / key).write_text("not a directory", encoding="utf-8")
+    else:
+        key = "../elsewhere"
+        data = json.loads(paths.binding.read_text(encoding="utf-8"))
+        data["current"] = key
+        paths.binding.write_text(json.dumps(data), encoding="utf-8")
+    before = paths.binding.read_bytes()
+    seen = _record_handoffs(monkeypatch)
+
+    rc = main(["-C", str(tmp_path), "takeover", "a"])
+
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert seen == []  # no spawn at all, in particular none at the root
+    assert f"the current session's cwd {key!r} cannot be used" in out
+    assert "Nothing was stopped." in out
+    assert paths.binding.read_bytes() == before
+    with db.open_db() as conn:
+        assert db.get_task(conn, tmp_path, LANE_A) is None  # no claim was taken either
+
+
+def test_takeover_refuses_a_missing_cwd_before_it_stops_a_live_lane(tmp_path, monkeypatch, capsys):
+    """The first check runs ahead of the stop: a lane that is running is not killed for a
+    takeover that could not have opened anything."""
+    _session_lane(tmp_path, current=PKG_B, ids={".": "ses_root", PKG_B: "ses_b"})
+    (tmp_path / PKG_B).rmdir()
+    with db.open_db() as conn:
+        db.claim_task(conn, tmp_path, LANE_A, 101, 1000.0)
+        db.record_provider(conn, tmp_path, LANE_A, [201], [2001.0])
+    live = {101: 1000.0, 201: 2001.0, os.getpid(): 5000.0}
+    events: list[str] = []
+    _seat(monkeypatch, live, events)
+    seen = _record_handoffs(monkeypatch)
+
+    assert main(["-C", str(tmp_path), "takeover", "a"]) == 2
+
+    assert "Nothing was stopped." in capsys.readouterr().out
+    assert events == [] and seen == []
+    assert set(live) == {101, 201, os.getpid()}
+    with db.open_db() as conn:
+        assert db.get_task(conn, tmp_path, LANE_A)["harness_pid"] == 101
+
+
+def test_a_directory_lost_during_the_stop_is_refused_and_says_the_lane_is_stopped(
+    tmp_path, monkeypatch, capsys
+):
+    """The second check runs on the binding actually used, after the stop and the claim. The
+    lane is already stopped by then, and the message names how to resume it."""
+    _session_lane(tmp_path, current=PKG_B, ids={".": "ses_root", PKG_B: "ses_b"})
+    with db.open_db() as conn:
+        db.claim_task(conn, tmp_path, LANE_A, 101, 1000.0)
+    live = {101: 1000.0, os.getpid(): 5000.0}
+    events: list[str] = []
+    _seat(monkeypatch, live, events)
+    stopping = spawn.kill_pid_tree
+
+    def kill_and_lose_the_directory(pid, **kwargs):
+        stopping(pid, **kwargs)
+        (tmp_path / PKG_B).rmdir()
+
+    monkeypatch.setattr(spawn, "kill_pid_tree", kill_and_lose_the_directory)
+    seen = _record_handoffs(monkeypatch)
+
+    rc = main(["-C", str(tmp_path), "takeover", "a"])
+
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert events == ["kill(101)"]
+    assert seen == []
+    assert "the current session's cwd 'src/PkgB' cannot be used" in out
+    assert "The lane is already stopped; resume it with `run a`." in out
+    assert "Nothing was stopped" not in out
+    with db.open_db() as conn:
+        assert db.get_task(conn, tmp_path, LANE_A) is None  # the claim is released on exit
+
+
+# --- status reports the current session and every session --------------------------------
+
+
+def _status_lane(tmp_path, current):
+    """Lane ``a`` with three sessions whose numbers all differ, so a reader that takes them
+    from the wrong session shows: root (gen 1), A (gens 1 and 2) and B (no generation)."""
+    from backseat_harness import storage
+    from backseat_harness.models import Binding, Generation, Session, TaskStatus
+
+    paths = _seed_lane(tmp_path, "a", TaskStatus.CONTINUE)
+
+    def session(cwd, uuid, *gens):
+        generations = [
+            Generation(n=n, native_id=native, transcript_bytes=size, provider="opencode")
+            for n, native, size in gens
+        ]
+        return Session(root_uuid=uuid, provider="opencode", cwd=cwd, generations=generations)
+
+    storage.save_binding(
+        paths,
+        Binding(
+            sessions={
+                ".": session(".", "11111111-0000-4000-8000-000000000000", (1, "ses_root", 10)),
+                PKG_A: session(
+                    PKG_A, "22222222-0000-4000-8000-000000000000",
+                    (1, "ses_a1", 20), (2, "ses_a2", 30),
+                ),
+                PKG_B: session(PKG_B, "33333333-0000-4000-8000-000000000000"),
+            },
+            current_cwd=current,
+        ),
+    )
+    return paths
+
+
+ALL_SESSIONS = [
+    {"cwd": ".", "provider": "opencode", "generation": 1,
+     "native_session_id": "ses_root", "transcript_bytes": 10},
+    {"cwd": PKG_A, "provider": "opencode", "generation": 2,
+     "native_session_id": "ses_a2", "transcript_bytes": 30},
+    {"cwd": PKG_B, "provider": "opencode", "generation": None,
+     "native_session_id": None, "transcript_bytes": 0},
+]
+
+
+def test_status_reports_the_current_session(tmp_path, capsys):
+    """Text and --format json: the current session's cwd, generation, id and size, and
+    every session in a list. Nothing is read from the root session or from another session."""
+    _status_lane(tmp_path, current=PKG_A)
+
+    assert main(["-C", str(tmp_path), "status", "a"]) == 0
+    assert capsys.readouterr().out == "a: continue | iter 3 | gen 2 | cwd src/PkgA\n"
+
+    assert main(["--format", "json", "-C", str(tmp_path), "status", "a"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["generation"] == 2
+    assert payload["native_session_id"] == "ses_a2"
+    assert payload["transcript_bytes"] == 30
+    assert payload["cwd"] == PKG_A
+    assert payload["sessions"] == ALL_SESSIONS
+    # The earlier keys keep their order; the new ones follow the binding's.
+    assert list(payload)[-4:] == ["native_session_id", "transcript_bytes", "cwd", "sessions"]
+    assert "root_uuid" not in json.dumps(payload)
+
+
+def test_status_names_a_current_session_that_has_no_generation(tmp_path, capsys):
+    """The current session ran no turn yet: its generation reads 1 as on a lane with no
+    binding, it has no id to report, and the other sessions' ids are not borrowed."""
+    _status_lane(tmp_path, current=PKG_B)
+
+    assert main(["-C", str(tmp_path), "status", "a"]) == 0
+    assert capsys.readouterr().out == "a: continue | iter 3 | gen 1 | cwd src/PkgB\n"
+
+    assert main(["--format", "json", "-C", str(tmp_path), "status", "a"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["generation"] == 1
+    assert "native_session_id" not in payload
+    assert "transcript_bytes" not in payload
+    assert payload["cwd"] == PKG_B
+    assert payload["sessions"] == ALL_SESSIONS
+
+
+def test_status_text_names_no_cwd_for_the_root_session(tmp_path, capsys):
+    _status_lane(tmp_path, current=".")
+
+    assert main(["-C", str(tmp_path), "status", "a"]) == 0
+    assert capsys.readouterr().out == "a: continue | iter 3 | gen 1\n"
+
+    assert main(["--format", "json", "-C", str(tmp_path), "status", "a"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert (payload["cwd"], payload["native_session_id"]) == (".", "ses_root")
+
+
+@pytest.mark.parametrize("argv", [["status", "a", "--json"], ["status", "--json"]])
+def test_status_json_envelope_on_a_v3_lane(tmp_path, capsys, argv):
+    """`--json` is the pinned envelope, key for key, on a lane with three sessions. It
+    reads state.json and the registry only, so no session data reaches it."""
+    _status_lane(tmp_path, current=PKG_A)
+
+    assert main(["-C", str(tmp_path), *argv]) == 0
+
+    out = capsys.readouterr().out
+    envelope = json.loads(out)
+    assert list(envelope) == ["generated_at", "tasks"]
+    [task] = envelope["tasks"]
+    assert list(task) == ["slug", "state", "iteration", "running"]
+    assert task == {"slug": "a", "state": "continue", "iteration": 3, "running": False}
+    for leaked in ("ses_", "sessions", "cwd", "src/Pkg", "transcript_bytes"):
+        assert leaked not in out
+    assert out == json.dumps(envelope, indent=2) + "\n"
+
+
+def test_status_json_on_a_lane_with_no_binding_has_no_session_keys(tmp_path, capsys):
+    """A lane that never ran has no binding: nothing to name, so the payload is today's."""
+    from backseat_harness.models import TaskStatus
+
+    _seed_lane(tmp_path, "a", TaskStatus.CONTINUE)
+
+    assert main(["--format", "json", "-C", str(tmp_path), "status", "a"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert "cwd" not in payload and "sessions" not in payload
+
+
+def test_status_on_a_lane_that_has_planned_but_not_started_a_turn(tmp_path, capsys):
+    """The plan persist leaves a binding with current "." and no sessions: status names no
+    cwd, reports generation 1 and no id, and lists no session. `--json` is the usual envelope."""
+    from backseat_harness import storage
+    from backseat_harness.models import Binding, TaskStatus
+
+    paths = _seed_lane(tmp_path, "a", TaskStatus.CONTINUE)
+    storage.save_binding(paths, Binding())
+
+    assert main(["-C", str(tmp_path), "status", "a"]) == 0
+    assert capsys.readouterr().out == "a: continue | iter 3 | gen 1\n"
+
+    assert main(["--format", "json", "-C", str(tmp_path), "status", "a"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["generation"] == 1
+    assert (payload["cwd"], payload["sessions"]) == (".", [])
+    assert "native_session_id" not in payload and "transcript_bytes" not in payload
+
+    assert main(["-C", str(tmp_path), "status", "a", "--json"]) == 0
+    [task] = json.loads(capsys.readouterr().out)["tasks"]
+    assert task == {"slug": "a", "state": "continue", "iteration": 3, "running": False}

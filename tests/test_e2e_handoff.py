@@ -550,7 +550,7 @@ def test_generate_task_detach_survives_the_plan_session_tree(tmp_path: Path, fak
 def test_goals_file_detach_survives_the_session_tree_and_reads_its_snapshot(
     tmp_path: Path, fake_home: Path
 ):
-    """1d: ``generate-task --goals-file PATH --detach`` from a session that then
+    """``generate-task --goals-file PATH --detach`` from a session that then
     edits and deletes PATH and is tree-killed. The daemon-owned generation
     leaves ``queued`` and reads the staging snapshot, never the original: the
     prompt it sends names ``goals-source.md``, carries the document persona,

@@ -206,7 +206,7 @@ def test_generating_row_links_its_source_session_to_the_transcript(workspace, so
 
 
 def test_a_chat_row_renders_exactly_the_markup_it_always_did(workspace):
-    """1a: a file source adds a branch; the chat row's cell is byte for byte the old one."""
+    """A file source adds a branch; the chat row's cell is byte for byte the old one."""
     make_staging(workspace, status="queued", created_at=time.time())
     ws_id = _register(workspace)
 

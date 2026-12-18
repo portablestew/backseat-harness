@@ -27,6 +27,10 @@ from typing import TextIO
 _MAX_FIELD_CHARS = 110
 _ELLIPSIS = "..."
 
+# The key of the session that runs in the workspace root (models.ROOT_CWD). Spelled
+# here so this module keeps importing nothing from the package.
+_ROOT_CWD = "."
+
 # ANSI styles, applied only when writing to a TTY.
 _RESET = "\033[0m"
 _STYLES = {
@@ -75,11 +79,19 @@ def iteration_start(
     generation: int,
     phase: str,
     *,
+    cwd: str | None = None,
     stream: TextIO | None = None,
 ) -> None:
-    """Announce the start of a loop iteration (or the plan phase)."""
+    """Announce the start of a loop iteration (or the plan phase).
+
+    ``cwd`` is the session's key. It is named only when it is not the workspace
+    root, so a single-directory task prints the same header as always.
+    """
     stream = stream or sys.stderr
-    prefix = f"[iter {iteration} gen {generation} {phase}]"
+    prefix = f"[iter {iteration} gen {generation} {phase}"
+    if cwd not in (None, _ROOT_CWD):
+        prefix += f" cwd {cwd}"
+    prefix += "]"
     # No user text to truncate here; print the header verbatim.
     line = prefix
     if _use_color(stream):
@@ -92,6 +104,13 @@ def operator_note(note: str, *, stream: TextIO | None = None) -> None:
     if not note:
         return
     _emit(stream or sys.stderr, "note", "  note:", note)
+
+
+def next_cwd(cwd: str | None, *, stream: TextIO | None = None) -> None:
+    """Print the directory the next managed turn will run in, when the verdict set one."""
+    if not cwd:
+        return
+    _emit(stream or sys.stderr, "prompt", "  cwd:", cwd)
 
 
 def next_prompt(prompt: str | None, *, stream: TextIO | None = None) -> None:

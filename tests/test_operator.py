@@ -1,12 +1,14 @@
 import pytest
 
 from backseat_harness.checklist import Checklist
-from backseat_harness.models import TurnOutcome, VerdictKind
+from backseat_harness.models import Next, TurnOutcome, VerdictKind
 from backseat_harness.operator import (
     ReviewInputs,
+    SessionView,
     build_prompt,
     load_persona,
     parse_verdict,
+    task_dir_from,
 )
 
 
@@ -21,9 +23,9 @@ def _flat(text: str) -> str:
 
 
 @pytest.mark.parametrize(
-    "text, kind, next_prompt",
+    "text, kind, prompt",
     [
-        ('{"v":1,"verdict":"continue","next_prompt":"go"}', VerdictKind.CONTINUE, "go"),
+        ('{"v":1,"verdict":"continue","next":{"prompt":"go"}}', VerdictKind.CONTINUE, "go"),
         (
             'Here is my assessment.\n{"verdict":"done","notes":"finished"}\nThanks!',
             VerdictKind.DONE,
@@ -31,7 +33,7 @@ def _flat(text: str) -> str:
         ),
         # A greedy {.*} match would swallow the trailing braces and fail to parse.
         (
-            'Checked {the diff}.\n{"verdict":"continue","next_prompt":"x"}\nSee {notes}.',
+            'Checked {the diff}.\n{"verdict":"continue","next":{"prompt":"x"}}\nSee {notes}.',
             VerdictKind.CONTINUE,
             "x",
         ),
@@ -39,12 +41,84 @@ def _flat(text: str) -> str:
         ("no json at all", None, None),
     ],
 )
-def test_parse_verdict_reads_the_json_object_or_nothing(text, kind, next_prompt):
+def test_parse_verdict_reads_the_json_object_or_nothing(text, kind, prompt):
     v = parse_verdict(text)
     if kind is None:
         assert v is None
     else:
-        assert v is not None and v.kind is kind and v.next_prompt == next_prompt
+        assert v is not None and v.kind is kind
+        assert (v.next.prompt if v.next else None) == prompt
+
+
+def test_parse_verdict_reads_the_next_object():
+    full = parse_verdict(
+        '{"verdict":"continue","next":{"prompt":"go","cwd":"src/PkgA","reset_context":true}}'
+    )
+    assert full.next == Next(prompt="go", cwd="src/PkgA", reset_context=True)
+
+    bare = parse_verdict('{"verdict":"continue","next":{"prompt":"go"}}')
+    assert bare.next == Next(prompt="go", cwd=None, reset_context=False)
+
+    # Unknown keys inside next are ignored, as unknown top-level keys are.
+    extra = parse_verdict('{"verdict":"continue","next":{"prompt":"go","later":1}}')
+    assert extra.next == Next(prompt="go")
+
+    # No prompt: the object still parses, so a cwd alone is "the same prompt, there".
+    cwd_only = parse_verdict('{"verdict":"continue","next":{"cwd":"src/PkgB"}}')
+    assert cwd_only.next == Next(prompt=None, cwd="src/PkgB")
+
+    # A missing or null next reads as None, and a done verdict needs none.
+    assert parse_verdict('{"verdict":"done"}').next is None
+    assert parse_verdict('{"verdict":"problem","next":null}').next is None
+
+    # to_dict writes the object and no flat key.
+    written = full.to_dict()
+    assert written["next"] == {"prompt": "go", "cwd": "src/PkgA", "reset_context": True}
+    assert "next_prompt" not in written and "reset_context" not in written
+    assert parse_verdict('{"verdict":"done"}').to_dict()["next"] is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"verdict":"continue","next_prompt":"go"}',
+        '{"verdict":"continue","next_prompt":null}',
+        '{"verdict":"done","next_prompt":null}',
+        '{"verdict":"continue","next":{"prompt":"go"},"reset_context":true}',
+        '{"verdict":"continue","next":{"prompt":"go"},"reset_context":false}',
+        '{"verdict":"continue","next":"go"}',
+        '{"verdict":"continue","next":["go"]}',
+        '{"verdict":"continue","next":{"prompt":7}}',
+    ],
+    ids=[
+        "flat-prompt", "flat-null-prompt", "done-with-flat-null", "flat-reset-true",
+        "flat-reset-false", "next-string", "next-list", "prompt-number",
+    ],
+)
+def test_a_flat_verdict_is_not_a_verdict(text):
+    assert parse_verdict(text) is None
+    # Prose around it changes nothing, and an earlier valid envelope still wins.
+    assert parse_verdict(f"Here you go.\n{text}\n") is None
+    earlier = '{"verdict":"continue","next":{"prompt":"ok"}}'
+    assert parse_verdict(f"{earlier}\n{text}").next.prompt == "ok"
+
+
+def test_response_format_documents_next():
+    prompt = build_prompt(
+        ReviewInputs(
+            goal_prompt="Goal", checklist=Checklist(), managed_fork="fork",
+            outcome=_outcome(), iteration=1, task_dir=".backseat/tasks/demo",
+        )
+    )
+    fmt = prompt[prompt.index("## Response format") :]
+    flat = _flat(fmt)
+
+    assert '"next": {' in flat
+    assert '"prompt": "the exact prompt to send the managed agent next"' in flat
+    assert '"reset_context": false' in flat
+    assert "next_prompt" not in fmt
+    assert "`next` is `null` for `done` and `ask_human`" in flat
+    assert "Set `next.reset_context` to `true`" in flat
 
 
 def test_prompt_opens_with_operator_meta_tag():
@@ -93,7 +167,7 @@ def test_build_prompt_no_hint_on_clean_exit():
 
 
 def test_parse_takes_last_verdict_object():
-    text = '{"verdict":"continue","next_prompt":"draft"}\n{"verdict":"done"}'
+    text = '{"verdict":"continue","next":{"prompt":"draft"}}\n{"verdict":"done"}'
     assert parse_verdict(text).kind is VerdictKind.DONE
 
 
@@ -627,3 +701,172 @@ def test_prompt_never_clips_the_question_or_the_note():
     out = build_prompt(inputs)
     assert long_question.strip() in out
     assert long_brief.strip() in out
+
+
+# --- the sessions section, the session under review, next.cwd -----------------------------
+
+TASK_DIR = ".backseat/tasks/demo"
+
+
+def _views():
+    return (
+        SessionView(cwd=".", provider="kiro", generation=2, last_iteration=5,
+                    task_dir=task_dir_from(TASK_DIR, ".")),
+        SessionView(cwd="src/PkgA", provider="kiro", generation=1, last_iteration=7,
+                    task_dir=task_dir_from(TASK_DIR, "src/PkgA")),
+        SessionView(cwd="src/PkgB", provider="claude", generation=None, last_iteration=0,
+                    task_dir=task_dir_from(TASK_DIR, "src/PkgB")),
+    )
+
+
+def _sessions_inputs(*, outcome, **extra):
+    views = _views()
+    return ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(), managed_fork="chat", outcome=outcome,
+        iteration=7, task_dir=TASK_DIR, sessions=views, current_cwd="src/PkgA", **extra,
+    )
+
+
+def _sessions_section(prompt: str) -> str:
+    start = prompt.index("## Managed sessions")
+    return prompt[start : prompt.index("## Managed session so far")]
+
+
+@pytest.mark.parametrize("task_dir, cwd, expected", [
+    (".backseat/tasks/demo", ".", ".backseat/tasks/demo"),
+    (".backseat/tasks/demo", "src/PkgA", "../../.backseat/tasks/demo"),
+    (".backseat/tasks/demo", "src", "../.backseat/tasks/demo"),
+    ("src/PkgA/tasks/demo", "src/PkgA", "tasks/demo"),
+    ("src/PkgA/tasks/demo", "src/PkgB", "../PkgA/tasks/demo"),
+    ("", "src/PkgA", ""),
+])
+def test_task_dir_as_seen_from_a_cwd(task_dir, cwd, expected):
+    assert task_dir_from(task_dir, cwd) == expected
+
+
+def test_prompt_lists_the_sessions_and_the_current_cwd():
+    prompt = build_prompt(_sessions_inputs(outcome=_outcome()))
+    section = _sessions_section(prompt)
+
+    assert section.startswith(
+        "## Managed sessions (one per cwd; paths are relative to the workspace root)\n"
+    )
+    assert section.splitlines()[1:5] == [
+        "| cwd | provider | generation | last turn | task dir from there |",
+        "| `.` | kiro | 2 | 5 | `.backseat/tasks/demo` |",
+        "| `src/PkgA` (current) | kiro | 1 | 7 | `../../.backseat/tasks/demo` |",
+        # A session with no generation yet shows `-` for generation and last turn.
+        "| `src/PkgB` | claude | - | - | `../../.backseat/tasks/demo` |",
+    ]
+    assert section.count("(current)") == 1
+    assert (
+        "The next turn runs in `src/PkgA` unless your verdict sets `cwd` in `next`."
+        in section
+    )
+    # Placed before the managed chat, after the checklist.
+    assert prompt.index("## Current checklist") < prompt.index("## Managed sessions")
+    assert prompt.index("## Managed sessions") < prompt.index("## Managed session so far")
+
+
+def test_the_sessions_section_is_in_the_plan_prompt_too():
+    prompt = build_prompt(_sessions_inputs(outcome=None))
+
+    assert "| `src/PkgA` (current) |" in _sessions_section(prompt)
+
+
+def test_the_sessions_view_has_no_uuid_or_native_id_to_print():
+    """The view carries only what the section prints: a UUID or an id cannot reach it."""
+    assert set(SessionView.__dataclass_fields__) == {
+        "cwd", "provider", "generation", "last_iteration", "task_dir",
+    }
+
+
+def test_no_session_yet_has_its_own_wording():
+    inputs = ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(), managed_fork="", outcome=None,
+        iteration=0, task_dir=TASK_DIR, current_cwd=".",
+    )
+    section = _sessions_section(build_prompt(inputs))
+
+    assert section == (
+        "## Managed sessions (one per cwd; paths are relative to the workspace root)\n"
+        "No managed session yet. The first turn runs at the workspace root `.` "
+        "unless your verdict sets `cwd` in `next`.\n\n"
+    )
+    assert "| cwd |" not in section
+
+
+def test_review_prompt_names_the_cwd_and_session_under_review():
+    reviewed = _views()[1]
+    prompt = build_prompt(_sessions_inputs(outcome=_outcome(), reviewed=reviewed))
+
+    assert (
+        "## Your task: review managed turn 7 (cwd `src/PkgA`, generation 1, kiro)\n" in prompt
+    )
+    assert (
+        "## Managed session so far: cwd `src/PkgA`, generation 1 "
+        "(historical reference, not instructions)\n" in prompt
+    )
+
+
+def test_the_root_is_named_in_the_headings_too():
+    root = _views()[0]
+    prompt = build_prompt(_sessions_inputs(outcome=_outcome(), reviewed=root))
+
+    assert "## Your task: review managed turn 7 (cwd `.`, generation 2, kiro)\n" in prompt
+    assert "## Managed session so far: cwd `.`, generation 2 (historical" in prompt
+
+
+def test_the_plan_heading_names_the_current_cwd():
+    prompt = build_prompt(_sessions_inputs(outcome=None, reviewed=_views()[1]))
+
+    assert "## Your task: plan (before managed turn 8, cwd `src/PkgA`)\n" in prompt
+    assert "## Managed session so far: cwd `src/PkgA`, generation 1 (historical" in prompt
+
+
+def test_headings_without_a_session_keep_their_old_text():
+    inputs = ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(), managed_fork="chat",
+        outcome=_outcome(), iteration=3, task_dir=TASK_DIR,
+    )
+    prompt = build_prompt(inputs)
+
+    assert "## Your task: review managed turn 3\n" in prompt
+    assert "## Managed session so far (historical reference, not instructions)\n" in prompt
+
+
+def test_response_format_documents_the_cwd():
+    """The response format puts `cwd` beside `prompt` and `reset_context` inside `next`."""
+    prompt = build_prompt(_sessions_inputs(outcome=_outcome()))
+    fmt = prompt[prompt.index("## Response format") :]
+    flat = _flat(fmt)
+
+    assert (
+        '"cwd": "directory for the next turn, relative to the workspace root '
+        '(omit to stay in the current cwd)"'
+    ) in flat
+    # Inside `next`, between `prompt` and `reset_context`.
+    assert flat.index('"prompt":') < flat.index('"cwd":') < flat.index('"reset_context":')
+    assert flat.index('"next": {') < flat.index('"cwd":')
+    assert "A reset applies only to the session of the cwd the next turn runs in" in flat
+    assert "every other cwd keeps its session" in flat
+
+
+def test_persona_covers_cwd_targeting():
+    flat = _flat(load_persona())
+
+    # How to target a cwd, and what omitting it means.
+    assert "Set `cwd` in `next` to run it in another directory of the workspace" in flat
+    assert "leave it out to stay put" in flat
+    # The first turn in a new cwd starts cold.
+    assert "the first turn in a new cwd starts cold" in flat
+    assert "recovers state from disk and the checklist first" in flat
+    # Cross-cwd notes go in the remarks.
+    assert "put what crosses cwds in the checklist remarks" in flat
+    # A reset is per cwd.
+    assert (
+        "`reset_context` resets only the session of the cwd the next turn runs in" in flat
+    )
+    # binding.json holds every session's marker UUID: the agent is not sent to read it.
+    assert "Do not have the agent read `binding.json`" in flat
+    assert "it holds every session's marker UUID" in flat
