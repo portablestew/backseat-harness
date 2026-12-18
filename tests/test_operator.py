@@ -121,6 +121,96 @@ def test_plan_prompt_with_existing_checklist_replans():
     assert "before managed turn 4" in prompt
 
 
+#: The two plan situations that predate the template, verbatim. Everything
+#: that is not "iteration 0 with steps" must keep rendering these exactly.
+REPLAN_SITUATION = (
+    "The loop is (re)starting with no prompt queued for the managed agent. "
+    "Re-assess where things stand from the checklist and the session so far, "
+    "correct the checklist if it has drifted from reality, and decide the next step."
+)
+EMPTY_NEW_TASK_SITUATION = (
+    "This is a new task: no managed turn has run yet and the checklist is empty. "
+    "Plan it. Break the goal into milestones and small, verifiable steps "
+    "(research; plan, including a test and validation plan, not just an "
+    "implementation plan; implement; test; verification and approval), scaled to "
+    "the task, and add them to the checklist, each with a short `title`. Then "
+    "write the first prompt, which should almost always be a research step, not "
+    "an edit."
+)
+
+
+def _plan_inputs(steps, iteration, **extra):
+    return ReviewInputs(
+        goal_prompt="Goal", checklist=Checklist(steps=steps), managed_fork="",
+        outcome=None, iteration=iteration, task_dir=".backseat/tasks/demo", **extra,
+    )
+
+
+TEMPLATE_STEPS = {
+    "research": {"title": "Probe the token budget", "status": "pending"},
+    "guard": {"title": "Write the guard", "status": "pending"},
+}
+
+
+def test_first_plan_call_with_template_steps_gets_the_new_task_wording():
+    """Row 2.5: no managed turn has run (iteration 0), so it is a new task even
+    though the checklist already holds steps, and the operator builds on them."""
+    prompt = build_prompt(_plan_inputs(TEMPLATE_STEPS, 0))
+    flat = _flat(prompt)
+
+    assert "This is a new task: no managed turn has run yet" in flat
+    assert "the checklist already holds steps" in flat
+    assert "Probe the token budget" in prompt
+    assert "Write the guard" in prompt
+    for phrase in (
+        "building on those steps instead of replacing them",
+        "fill in or retitle a step",
+        "change its status",
+        "cancel one that does not fit this goal with the reason in its notes",
+        "add steps around them",
+        "A step cannot be removed.",
+    ):
+        assert phrase in flat, phrase
+    assert "Re-assess" not in prompt
+    assert "(re)starting" not in prompt
+    assert "the checklist is empty" not in prompt
+    assert "## Your task: plan (before managed turn 1)\n" in prompt
+
+
+def test_the_owner_brief_still_rides_the_template_plan_call():
+    prompt = build_prompt(_plan_inputs(TEMPLATE_STEPS, 0, owner_brief="Ship it by Friday"))
+
+    assert "the checklist already holds steps" in _flat(prompt)
+    assert "The task owner's brief above is new input from this run" in _flat(prompt)
+
+
+def test_plan_prompt_with_no_steps_does_not_say_the_checklist_holds_steps():
+    """Row 2.6: the empty-checklist text is today's, with nothing about steps to build on."""
+    prompt = build_prompt(_plan_inputs({}, 0))
+
+    assert EMPTY_NEW_TASK_SITUATION in prompt
+    assert "already holds steps" not in prompt
+    assert "building on those steps" not in prompt
+    assert "A step cannot be removed." not in prompt
+    assert "## Your task: plan (before managed turn 1)\n" in prompt
+
+
+@pytest.mark.parametrize("iteration", [1, 3])
+def test_replan_wording_is_unchanged_once_a_managed_turn_has_run(iteration):
+    prompt = build_prompt(_plan_inputs(TEMPLATE_STEPS, iteration))
+
+    assert REPLAN_SITUATION in prompt
+    assert "already holds steps" not in prompt
+    assert f"## Your task: plan (before managed turn {iteration + 1})\n" in prompt
+
+
+def test_an_empty_checklist_past_iteration_zero_keeps_the_new_task_text():
+    prompt = build_prompt(_plan_inputs({}, 3))
+
+    assert EMPTY_NEW_TASK_SITUATION in prompt
+    assert "already holds steps" not in prompt
+
+
 def test_verify_commands_listed_when_configured():
     inputs = ReviewInputs(
         goal_prompt="Goal", checklist=Checklist(), managed_fork="fork",

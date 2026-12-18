@@ -6,7 +6,16 @@ import warnings
 
 import pytest
 
-from backseat_harness.checklist import Checklist, all_done, merge_update, save_checklist
+from backseat_harness.checklist import (
+    STEP_FIELDS,
+    Checklist,
+    TemplateError,
+    all_done,
+    load_template,
+    merge_update,
+    parse_template,
+    save_checklist,
+)
 
 
 def test_upsert_new_step():
@@ -306,3 +315,164 @@ def test_save_checklist_keeps_non_ascii_unescaped(tmp_path):
 
     assert "café — naïve" in path.read_text(encoding="utf-8")
     assert json.loads(path.read_text(encoding="utf-8"))["steps"]["s1"]["title"] == "café — naïve"
+
+
+# --- the workspace checklist template ---------------------------------------------
+
+NOW = 1234.5
+
+
+def _write_template(tmp_path, content):
+    path = tmp_path / "checklist-template.json"
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        text = content if isinstance(content, str) else json.dumps(content)
+        path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_template_is_normalised_like_an_operator_update(tmp_path):
+    template = {
+        "steps": {
+            "s1": {
+                "title": "Write the probe",
+                "status": "blocked",
+                "notes": "waits on the fixture",
+                "evidence": "none yet",
+                "model": "thinker",
+                "artifacts": ["probe.md", "notes/plan.md", "probe.md", "", 7],
+                "updated_at": 1.0,
+                "danger": "dropped",
+            },
+            "s2": {"title": "Ship", "status": "weird", "notes": None, "extra": 1},
+        },
+        "remarks": ["first", "second"],
+    }
+    path = _write_template(tmp_path, template)
+
+    loaded = load_template(path, now=NOW)
+
+    assert loaded is not None
+    # Every per-step field the checklist knows survives, the harness clock is
+    # stamped over the file's own updated_at, and the unknown field is gone.
+    assert set(loaded.steps["s1"]) == STEP_FIELDS
+    assert loaded.steps["s1"] == {
+        "title": "Write the probe",
+        "status": "blocked",
+        "notes": "waits on the fixture",
+        "evidence": "none yet",
+        "model": "thinker",
+        "artifacts": ["probe.md", "notes/plan.md"],
+        "updated_at": NOW,
+    }
+    # An invalid status is pending and a null field is dropped, silently.
+    assert loaded.steps["s2"] == {"title": "Ship", "status": "pending", "updated_at": NOW}
+    assert loaded.remarks == ["first", "second"]
+    # The same result as handing the template to merge_update as an operator update.
+    assert loaded == merge_update(Checklist(), template, now=NOW)
+
+
+@pytest.mark.parametrize(
+    "template, why",
+    [
+        ([], "top-level list"),
+        ("a string", "top-level string"),
+        ({"steps": []}, "steps as a list"),
+        ({"steps": "s1"}, "steps as a string"),
+        ({"steps": {"s1": "Write it"}}, "a step that is a string"),
+        ({"steps": {"s1": ["title"]}}, "a step that is a list"),
+        ({"steps": {"s1": None}}, "a step that is null"),
+        ({"steps": {"": {"title": "x"}}}, "an empty step id"),
+        ({"remarks": 3}, "remarks as an int"),
+        ({"remarks": "note"}, "remarks as a string"),
+        ({"steps": {"s1": {"status": ["done"]}}}, "a status merge_update cannot take (list)"),
+        ({"steps": {"s1": {"status": {"a": 1}}}}, "a status merge_update cannot take (object)"),
+    ],
+    ids=lambda value: value if isinstance(value, str) and len(value) > 12 else None,
+)
+def test_malformed_templates_raise_template_error(tmp_path, template, why):
+    path = _write_template(tmp_path, template)
+
+    with pytest.raises(TemplateError) as raised:
+        load_template(path, now=NOW)
+
+    assert str(path) in str(raised.value), why
+    with pytest.raises(TemplateError):
+        parse_template(template, now=NOW)
+
+
+def test_a_string_status_that_is_not_a_status_is_pending_not_malformed():
+    result = parse_template({"steps": {"s1": {"title": "x", "status": "weird"}}}, now=NOW)
+
+    assert result.steps["s1"]["status"] == "pending"
+
+
+def test_null_steps_and_remarks_count_as_absent():
+    assert parse_template({"steps": None, "remarks": None}, now=NOW) == Checklist()
+
+
+def test_missing_template_is_none_and_empty_steps_is_inert(tmp_path):
+    assert load_template(tmp_path / "no-such-template.json") is None
+
+    for inert in ({"steps": {}}, {}, {"steps": {}, "remarks": []}):
+        path = _write_template(tmp_path, inert)
+        assert load_template(path, now=NOW) == Checklist()
+
+    only_remarks = _write_template(tmp_path, {"remarks": ["a note"]})
+    assert load_template(only_remarks, now=NOW) == Checklist(remarks=["a note"])
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{",
+        "",
+        "   \n",
+        b"\xff\xfe not utf-8 \x80",
+        "[" * 1_000_000,
+        '{"steps": {}} trailing',
+    ],
+    ids=["invalid-json", "empty-file", "blank-file", "not-utf8", "nested-1m", "trailing-text"],
+)
+def test_template_loader_wraps_every_failure(tmp_path, capsys, content):
+    path = _write_template(tmp_path, content)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(TemplateError) as raised:
+            load_template(path, now=NOW)
+
+    assert str(path) in str(raised.value)
+    # The loader prints nothing: warning is the caller's job.
+    assert capsys.readouterr() == ("", "")
+
+
+def test_a_template_path_that_is_a_directory_is_a_template_error(tmp_path):
+    path = tmp_path / "checklist-template.json"
+    path.mkdir()
+
+    with pytest.raises(TemplateError):
+        load_template(path)
+
+
+def test_an_unreadable_template_is_a_template_error(tmp_path, monkeypatch):
+    path = _write_template(tmp_path, {"steps": {}})
+
+    def denied(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(type(path), "read_text", denied)
+
+    with pytest.raises(TemplateError) as raised:
+        load_template(path)
+
+    assert "PermissionError" in str(raised.value)
+
+
+def test_config_exposes_the_workspace_template_path(tmp_path):
+    from backseat_harness.config import Config
+
+    config = Config(workspace_root=tmp_path)
+
+    assert config.checklist_template_path == tmp_path / ".backseat" / "checklist-template.json"

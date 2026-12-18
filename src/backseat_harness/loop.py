@@ -18,6 +18,7 @@ fakes.
 
 from __future__ import annotations
 
+import copy
 import sys
 import time
 from collections.abc import Callable
@@ -266,15 +267,61 @@ def run_task(
     # operator prompt — carried here across turns, never persisted to disk.
     slot_residue: str | None = None
 
+    # The workspace checklist template (docs 2-plan S8). Loaded at most once per
+    # run, the first time the first plan call asks for it, so a missing file is
+    # read once and a malformed one is warned about once. ``None`` once loaded
+    # means "no usable template".
+    template_loaded = False
+    template: checklist_mod.Checklist | None = None
+    # Whether the plan call just made ran out of attempts, so the plan-phase
+    # persist knows its verdict is the loop's own `problem`, not the operator's.
+    plan_exhausted = False
+
+    def starting_checklist() -> checklist_mod.Checklist:
+        """The checklist the first plan call starts from.
+
+        The saved one, except when no managed turn has run (``state.iteration``
+        is 0) and the saved one has no steps: then the workspace template's
+        steps, with the saved remarks kept in front of the template's. The
+        operator prompt, the plan-phase slot resolution and the plan-phase merge
+        base all read this, so the steps the operator sees are the steps that
+        get saved. Nothing is written here: a failed plan call leaves the file
+        as it was, and the next attempt starts from the template again.
+        """
+        nonlocal template, template_loaded
+        saved = checklist_mod.load_checklist(paths.checklist)
+        if saved.steps or state.iteration != 0:
+            return saved
+        if not template_loaded:
+            template_loaded = True
+            path = config.checklist_template_path
+            try:
+                template = checklist_mod.load_template(path)
+            except checklist_mod.TemplateError as exc:
+                rel = path.relative_to(config.workspace_root).as_posix()
+                reason = str(exc).removeprefix(f"{path}: ")
+                print(
+                    f"[warn] task: ignoring {rel} ({reason}); "
+                    "starting from an empty checklist",
+                    file=sys.stderr,
+                )
+                template = None
+        if template is None:
+            return saved
+        return checklist_mod.Checklist(
+            steps=copy.deepcopy(template.steps),
+            remarks=[*saved.remarks, *template.remarks],
+        )
+
     def call_operator(
         outcome: TurnOutcome | None,
         transcript_file: str | None,
         slot_warning: str | None = None,
     ) -> Verdict:
-        nonlocal slot_residue
+        nonlocal slot_residue, plan_exhausted
         inputs = op.ReviewInputs(
             goal_prompt=goal,
-            checklist=checklist_mod.load_checklist(paths.checklist),
+            checklist=starting_checklist(),
             managed_fork=_operator_fork(binding, provider),
             outcome=outcome,
             iteration=state.iteration,
@@ -395,6 +442,7 @@ def run_task(
             )
 
         residue: str | None = None
+        plan_exhausted = verdict is None
         if verdict is None:
             # Every attempt failed to yield a verdict. Say so in the ledger
             # notes (_persist) and the operator-note line a watcher reads
@@ -452,13 +500,19 @@ def run_task(
         # (nothing is spawned here) and the review phase re-resolves, so the
         # warning is one-shot rather than carried across the boundary.
         _plan_model, _plan_slot_source, plan_warning = _resolve_turn_model(
-            checklist_mod.load_checklist(paths.checklist), config
+            starting_checklist(), config
         )
         verdict = call_operator(None, prior, slot_warning=plan_warning)
         with progress.step("persist plan verdict"):
+            # An accepted verdict merges onto what the operator was shown, the
+            # template included. A plan call that ran out of attempts is the
+            # loop's own `problem`: it merges onto the saved checklist, so no
+            # template step reaches the file and the next run starts over from
+            # the template.
             _persist(
                 paths, state, binding, verdict, None,
                 phase="plan", owner_brief=owner_brief,
+                base=None if plan_exhausted else starting_checklist(),
             )
         _report(verdict)
         last_verdict = verdict.kind
@@ -995,6 +1049,7 @@ def _persist(
     phase: str,
     model: str | None = None,
     owner_brief: str | None = None,
+    base: checklist_mod.Checklist | None = None,
 ) -> None:
     """Apply a verdict to disk. The harness is the only writer.
 
@@ -1011,8 +1066,12 @@ def _persist(
     run: the owner's words enter the conversation here, the ledger logs each
     utterance once, and the run's review lines never repeat it. None on review
     lines and on runs without a brief.
+
+    ``base`` is the checklist the verdict merges onto. None, the default, is the
+    one on disk. Only the plan phase passes one: the workspace template, which
+    is not on disk yet.
     """
-    current = checklist_mod.load_checklist(paths.checklist)
+    current = base if base is not None else checklist_mod.load_checklist(paths.checklist)
     merged = checklist_mod.merge_update(current, verdict.checklist_update)
     checklist_mod.save_checklist(paths.checklist, merged)
     storage.save_binding(paths, binding)

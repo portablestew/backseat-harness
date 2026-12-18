@@ -306,12 +306,31 @@ def _model_slots_section(inputs: ReviewInputs) -> str:
 
 
 def _plan_task(inputs: ReviewInputs) -> str:
-    if inputs.checklist.steps:
+    # "No managed turn has run yet" is ``iteration == 0``: the field the header
+    # below already uses, so the wording and the header cannot disagree. A
+    # checklist that holds steps at that point came from a workspace template or
+    # an earlier plan, and the operator builds on it. Past iteration 0 the
+    # presence of steps still means a re-plan.
+    if inputs.checklist.steps and inputs.iteration > 0:
         situation = (
             "The loop is (re)starting with no prompt queued for the managed agent. "
             "Re-assess where things stand from the checklist and the session so "
             "far, correct the checklist if it has drifted from reality, and decide "
             "the next step."
+        )
+    elif inputs.checklist.steps:
+        situation = (
+            "This is a new task: no managed turn has run yet, and the checklist "
+            "already holds steps (from a workspace template or an earlier plan). "
+            "Plan it, building on those steps instead of replacing them: fill in "
+            "or retitle a step, change its status, cancel one that does not fit "
+            "this goal with the reason in its notes, and add steps around them. "
+            "A step cannot be removed. Where the goal needs more than they cover, "
+            "break it into milestones and small, verifiable steps (research; plan, "
+            "including a test and validation plan, not just an implementation "
+            "plan; implement; test; verification and approval), scaled to the "
+            "task, each with a short `title`. Then write the first prompt, which "
+            "should almost always be a research step, not an edit."
         )
     else:
         situation = (

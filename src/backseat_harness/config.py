@@ -270,6 +270,11 @@ class Config:
     def tasks_dir(self) -> Path:
         return self.backseat_dir / "tasks"
 
+    @property
+    def checklist_template_path(self) -> Path:
+        """The workspace's checklist template. Workspace level only: no task override."""
+        return self.backseat_dir / "checklist-template.json"
+
     def task_dir(self, slug: str) -> Path:
         return self.tasks_dir / slug
 

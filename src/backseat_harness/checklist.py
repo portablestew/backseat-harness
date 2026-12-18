@@ -164,6 +164,65 @@ def load_checklist(path: Path) -> Checklist:
     return Checklist.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
 
+class TemplateError(ValueError):
+    """A checklist template that cannot be used. The message says why."""
+
+
+def parse_template(data: Any, *, now: float | None = None) -> Checklist:
+    """A workspace checklist template, normalised the way an operator update is.
+
+    ``merge_update`` is lenient by design and never reports a bad input, so the
+    shape is checked first. Malformed, raised as :class:`TemplateError`: a
+    top-level value that is not an object, ``steps`` present but not an object,
+    a step that is not an object, an empty step id, and ``remarks`` present but
+    not a list. A ``null`` ``steps`` or ``remarks`` counts as absent, like any
+    other ``null`` field.
+
+    The shape then goes through ``merge_update(Checklist(), ...)``. Unknown step
+    fields are dropped, an invalid ``status`` becomes ``pending``, ``null``
+    fields are dropped and ``updated_at`` is stamped from ``now`` (the harness
+    clock), never copied from the file. Whatever ``merge_update`` cannot take at
+    all, such as a ``status`` that is a list, is malformed as well.
+    """
+    if not isinstance(data, dict):
+        raise TemplateError("the template must be a JSON object")
+    steps = data.get("steps")
+    if steps is not None:
+        if not isinstance(steps, dict):
+            raise TemplateError("'steps' must be an object keyed by step id")
+        for step_id, step in steps.items():
+            if not step_id:
+                raise TemplateError("a step id must not be empty")
+            if not isinstance(step, dict):
+                raise TemplateError(f"step {step_id!r} must be an object")
+    remarks = data.get("remarks")
+    if remarks is not None and not isinstance(remarks, list):
+        raise TemplateError("'remarks' must be a list")
+    try:
+        return merge_update(Checklist(), {"steps": steps, "remarks": remarks}, now=now)
+    except Exception as exc:
+        raise TemplateError(f"cannot be normalised: {type(exc).__name__}: {exc}") from exc
+
+
+def load_template(path: Path, *, now: float | None = None) -> Checklist | None:
+    """Read a checklist template: ``None`` when there is no file, else a Checklist.
+
+    Anything wrong with a file that is there is a :class:`TemplateError` and
+    nothing else (an unreadable path, a directory, bytes that are not UTF-8,
+    invalid or empty JSON, JSON nested past the recursion limit, a bad shape),
+    because a bad template must never fail a lane. This prints nothing: the
+    caller decides whether and how often to warn.
+    """
+    try:
+        if not path.exists():
+            return None
+        return parse_template(json.loads(path.read_text(encoding="utf-8")), now=now)
+    except TemplateError as exc:
+        raise TemplateError(f"{path}: {exc}") from exc
+    except Exception as exc:
+        raise TemplateError(f"{path}: {type(exc).__name__}: {exc}") from exc
+
+
 def save_checklist(path: Path, checklist: Checklist) -> None:
     """Write the checklist through the same atomic, retried door as state/binding.
 
