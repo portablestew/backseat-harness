@@ -21,7 +21,7 @@ from backseat_harness import logs as logs_mod
 from backseat_harness import marker as marker_mod
 from backseat_harness.cwd import CwdError
 from backseat_harness.history import SessionInfo
-from backseat_harness.loop import _spawn_target, run_task
+from backseat_harness.loop import _session_key, _spawn_target, run_task
 from backseat_harness.models import Binding, Generation, Session, TaskStatus, VerdictKind
 from backseat_harness.providers.base import TurnResult
 
@@ -1811,3 +1811,87 @@ def test_the_first_turn_of_a_lane_with_no_sessions_starts_under_the_configured_p
     assert saved["provider"] == "other"
     assert [g["provider"] for g in saved["generations"]] == ["other"]
     assert all("provider switched" not in prompt for prompt in operator.prompts)
+
+
+# --- the ledger names the managed chat each review judged ----------------------------
+
+
+def _raw_ledger(paths) -> list[dict]:
+    """The ledger as written to disk, one dict per line."""
+    return [json.loads(x) for x in paths.ledger.read_text(encoding="utf-8").splitlines()]
+
+
+def _silent_runner(provider, spec):
+    """A managed turn whose provider reports no session id."""
+    return TurnResult(
+        exit_code=0, timed_out=False, duration_s=0.1,
+        native_session_id=None, stdout="", stderr="",
+    )
+
+
+def test_each_review_line_names_the_managed_chat_of_its_own_cwd(config, task, chats):
+    slug, paths = task
+    _dir(config, A)
+    operator = Operator(paths, [
+        _verdict(prompt="plan: to A", cwd=A),
+        _verdict(prompt="to root", cwd="."),
+        _verdict(prompt="to A again", cwd=A),
+        _verdict("done"),
+    ])
+
+    _run(config, slug, MintingRunner(), operator)
+
+    plan, first_a, root, second_a = _raw_ledger(paths)
+    # A plan line judges no turn: no cwd and no managed chat.
+    assert (plan["phase"], plan["cwd"], plan["managed_session"]) == ("plan", None, None)
+    assert (first_a["cwd"], first_a["managed_session"]) == (A, "fake_history:id-1")
+    assert (root["cwd"], root["managed_session"]) == (".", "fake_history:id-2")
+    # Back in A the session resumes, so its chat is the one it started in.
+    assert (second_a["cwd"], second_a["managed_session"]) == (A, "fake_history:id-1")
+    # The key is the one the binding holds for each session.
+    binding = storage.load_binding(paths)
+    assert [g.native_id for g in binding.sessions[A].generations] == ["id-1"]
+    assert [g.native_id for g in binding.sessions["."].generations] == ["id-2"]
+
+
+def test_a_resumed_turn_that_reports_no_id_is_linked_to_the_binding_id(config, task, chats):
+    slug, paths = task
+    _save_lane(config, paths, B, {B: (UB, [_gen(1, "id-b")])})
+    operator = Operator(paths, [_verdict(prompt="resume", cwd=B), _verdict("done")])
+
+    _run(config, slug, _silent_runner, operator)
+
+    plan, review = _raw_ledger(paths)
+    assert plan["managed_session"] is None
+    assert (review["cwd"], review["managed_session"]) == (B, "fake_history:id-b")
+
+
+def test_a_first_turn_with_no_id_anywhere_has_no_managed_session(config, task, chats):
+    slug, paths = task
+    operator = Operator(paths, [_verdict("done")])
+
+    _run(config, slug, _silent_runner, operator, first_prompt="go")
+
+    (review,) = _raw_ledger(paths)
+    assert review["phase"] == "review"
+    assert "managed_session" in review
+    assert review["managed_session"] is None
+
+
+def test_the_session_key_is_none_without_a_current_generation_or_id():
+    provider = FakeProvider()
+
+    assert _session_key(provider, Binding()) is None  # no session at all
+    assert _session_key(provider, Binding.root_only("u", "fake")) is None  # no generation
+    assert _session_key(provider, Binding.root_only("u", "fake", [Generation(n=1)])) is None
+    stale = Binding(
+        sessions={".": Session(root_uuid="u", provider="fake", cwd=".")}, current_cwd="gone"
+    )
+    assert _session_key(provider, stale) is None  # current cwd names no session
+    with_id = Binding.root_only("u", "fake", [Generation(n=1, native_id="id-9")])
+    assert _session_key(provider, with_id) == "fake_history:id-9"
+    # The newest generation is the one named.
+    two = Binding.root_only(
+        "u", "fake", [Generation(n=1, native_id="old"), Generation(n=2, native_id="new")]
+    )
+    assert _session_key(provider, two) == "fake_history:new"

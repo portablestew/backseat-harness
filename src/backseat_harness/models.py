@@ -366,6 +366,17 @@ def _ledger_next(raw: Any) -> Next | None:
         return None
 
 
+def _ledger_steps(raw: Any) -> tuple[str, ...]:
+    """A ledger line's ``steps_changed``: a list of step ids, else ``()``.
+
+    An absent key, a non-list and a list holding anything but strings all read
+    as no recorded changes rather than failing the line.
+    """
+    if not isinstance(raw, list) or not all(isinstance(s, str) for s in raw):
+        return ()
+    return tuple(raw)
+
+
 @dataclass(frozen=True)
 class LedgerEntry:
     """One append-only record of a completed iteration (ledger.jsonl)."""
@@ -414,6 +425,23 @@ class LedgerEntry:
     #: steering. None on review lines and on runs without a brief. Lines
     #: written before the field existed read back as None.
     owner_brief: str | None = None
+    #: The ids of the checklist steps whose saved entry changed in this call's
+    #: merge, compared with the checklist the merge started from: steps that
+    #: were added, or whose status, title, notes, evidence, artifacts or model
+    #: changed. A step the verdict echoed back unchanged is not listed, and a
+    #: call whose verdict changes nothing (an exhausted one) lists none. Lines
+    #: written before the field existed read back as ``()``.
+    steps_changed: tuple[str, ...] = ()
+    #: The operator call's own chat, as ``history_provider:native_id`` (the shape
+    #: the web chat viewer takes), when the provider reported one; None when it
+    #: did not and on lines written before the field existed. When a call was
+    #: re-asked, the last attempt's chat.
+    operator_session: str | None = None
+    #: The managed chat of the turn this review line judges, as
+    #: ``history_provider:native_id``, from the session binding's resolved id.
+    #: None on a plan line, which spawns no turn, when the turn left no id, and
+    #: on lines written before the field existed.
+    managed_session: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -437,6 +465,9 @@ class LedgerEntry:
             "notes": self.notes,
             "next": self.next.to_dict() if self.next is not None else None,
             "owner_brief": self.owner_brief,
+            "steps_changed": list(self.steps_changed),
+            "operator_session": self.operator_session,
+            "managed_session": self.managed_session,
         }
 
     @classmethod
@@ -457,6 +488,9 @@ class LedgerEntry:
             # not one either (config parsing drops those), so both read None.
             model=data.get("model") or None,
             owner_brief=data.get("owner_brief") or None,
+            steps_changed=_ledger_steps(data.get("steps_changed")),
+            operator_session=data.get("operator_session") or None,
+            managed_session=data.get("managed_session") or None,
         )
 
 

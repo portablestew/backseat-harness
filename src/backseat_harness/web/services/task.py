@@ -22,9 +22,10 @@ Wraps the seams from 2-plan.md §5 so routes/templates stay thin:
 from __future__ import annotations
 
 import json
-import re
+import math
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -37,8 +38,7 @@ from backseat_harness.config import (
     load_config,
     sanitize_slug,
 )
-from backseat_harness.models import BindingFormatError, TaskStatus
-from backseat_harness.providers import get_provider
+from backseat_harness.models import BindingFormatError, LedgerEntry, TaskStatus
 from backseat_harness.spawn import cli_argv
 from backseat_harness.web.paths import resolve_inside
 
@@ -251,106 +251,6 @@ def _chat_href(key: object) -> str | None:
     return f"/chat/{provider}/{quote(conversation_id, safe='')}"
 
 
-#: One operator call's log: ``iter-<iteration>.operator.<attempt>.log``.
-#: Iteration is zero-padded, the attempt is not, so ordering is parsed rather
-#: than trusted to the filename.
-_OPERATOR_LOG_RE = re.compile(r"^iter-(\d+)\.operator\.(\d+)\.log$")
-
-
-def _newest_operator_log(task_dir: Path) -> Path | None:
-    """The lane's most recent operator-call log, or None when none was written."""
-    logs_dir = task_dir / "logs"
-    if not logs_dir.is_dir():
-        return None
-    newest: tuple[int, int] | None = None
-    newest_path: Path | None = None
-    for path in logs_dir.iterdir():
-        match = _OPERATOR_LOG_RE.match(path.name)
-        if match is None or not path.is_file():
-            continue
-        key = (int(match.group(1)), int(match.group(2)))
-        if newest is None or key > newest:
-            newest, newest_path = key, path
-    return newest_path
-
-
-def _operator_transcript_href(ws_path: Path, slug: str, task_dir: Path) -> str | None:
-    """The newest operator call's transcript URL, or None.
-
-    The per-call log is the exact record of which stored session the last
-    operator invocation used, and it is already on disk. Reading it avoids a
-    content search at page load, and it still resolves the most recent operator
-    session for a lane that ran before this link existed. The provider adapter
-    parses the id out of the same event stream it parses for a managed turn.
-    """
-    path = _newest_operator_log(task_dir)
-    if path is None:
-        return None
-    try:
-        config = load_config(ws_path, slug)
-        provider = get_provider(config.operator.provider)
-        text = path.read_text(encoding="utf-8", errors="replace")
-        native_id = provider.parse_result(0, text, text)
-    except Exception:
-        # A diagnostic link is never worth failing the page for: an unregistered
-        # operator provider, an unreadable log, or a stream with no id all leave
-        # the row out, exactly as a lane that never ran does.
-        return None
-    if not native_id:
-        return None
-    return _chat_href(f"{provider.history_provider}:{native_id}")
-
-
-def _manager_transcript_href(task_dir: Path) -> str | None:
-    """The generate-task manager's transcript URL, when the lane records one.
-
-    A lane promoted from a generation carries the manager call's
-    ``provider:conversation_id`` in ``manager.json`` (see manager.PROVENANCE_KEYS).
-    A hand-written lane has no manifest, so it has no manager transcript.
-    """
-    manifest = manager.read_manifest(task_dir)
-    if manifest is None:
-        return None
-    return _chat_href(manifest.get("manager_session"))
-
-
-def _session_href(session) -> str | None:
-    """The live-transcript URL of one session: its newest generation with an id.
-
-    So a generation whose first turn has not reported an id yet still points at
-    the previous turn's still-readable chat. The provider is the generation's
-    own, so a chat started under another CLI before a switch opens under the
-    store that holds it; a generation with none falls back to its session's.
-    """
-    gen = next((g for g in reversed(session.generations) if g.native_id), None)
-    if gen is None:
-        return None
-    try:
-        history_provider = get_provider(gen.provider or session.provider).history_provider
-    except Exception:
-        return None
-    return _chat_href(f"{history_provider}:{gen.native_id}")
-
-
-def _managed_transcript_href(task_dir: Path) -> str | None:
-    """The managed session's live-transcript URL, or None.
-
-    ``binding.json`` names the current generation's native session id, so the
-    regular chat viewer can render the *session* -- which the CLI keeps writing
-    as a turn runs -- rather than the ``transcript.md`` snapshot the loop only
-    rewrites once a turn ends. The page link is the current session's (the one
-    the last turn ran in); every session's own link is in the Sessions table.
-    """
-    try:
-        binding = storage.load_binding(TaskPaths(task_dir))
-    except Exception:
-        return None
-    session = binding.current_session if binding is not None else None
-    if session is None:
-        return None
-    return _session_href(session)
-
-
 #: Badge text for each :func:`manager.generation_state` value.
 GENERATION_BADGES = {
     "generating": "generating",
@@ -430,47 +330,134 @@ def resolve_workspace(ws_id: int) -> Path | None:
 
 
 @dataclass(frozen=True)
-class SessionRow:
-    """One managed session of a task (one cwd), as the Sessions table shows it.
+class TranscriptLink:
+    """One chat a Transcripts row can open.
 
-    Carries no root UUID: a UUID is the session's identity in the chat history
-    and the page has no use for it. ``href`` is the chat-viewer URL of the
-    session's newest generation that recorded an id, or None before one has.
+    ``href`` is the chat-viewer URL, or None when the ledger line recorded no
+    usable key for it: the cell then shows the label and a dash.
     """
 
-    cwd: str
-    provider: str
-    #: Newest generation number; None for a session that has not run a turn.
-    generation: int | None
-    #: The lane iteration of the session's last turn; 0 if it has not run one.
-    last_iteration: int
-    current: bool
+    label: str
     href: str | None
 
 
-def _task_sessions(task_dir: Path) -> list[SessionRow]:
-    """Every session of the lane in the binding's order, the current one marked.
+@dataclass(frozen=True)
+class TranscriptRow:
+    """One row of the task page's Transcripts table: one place where work happened.
 
-    Empty when the lane has no binding or one this version does not read: the
-    page never fails on this read.
+    ``kind`` is ``generation`` (the task generator's chat), ``plan`` (the
+    operator's plan calls) or ``cwd`` (one managed session's directory).
+    ``location`` is what the Location cell shows: the cwd key for a ``cwd``
+    row, else a fixed name. ``updated`` is a timestamp the page can format, or
+    None. ``steps`` pairs each changed step id with its current title in
+    ``checklist.json``, None when the checklist has no such step.
+    """
+
+    kind: str
+    location: str
+    updated: float | None
+    steps: tuple[tuple[str, str | None], ...]
+    links: tuple[TranscriptLink, ...]
+
+
+def _stamp(value: object) -> float | None:
+    """``value`` as a timestamp the page can format, else None.
+
+    ``json.loads`` accepts ``NaN``, ``Infinity`` and ``1e30``, and a hand-edited
+    file can hold a string. The template's ``format_datetime`` filter (see
+    ``web/routes/task.py``) runs after the row builder's guard, so a value it
+    would choke on is turned into None here, using the same conversion.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        stamp = float(value)
+        if not math.isfinite(stamp):
+            return None
+        datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return None
+    return stamp
+
+
+def _transcript_rows(task_dir: Path, steps: dict) -> list[TranscriptRow]:
+    """The Transcripts table's rows for one lane, oldest ``Updated`` first.
+
+    Built only from the lane's own records: ``ledger.jsonl`` (each line names
+    the chats of its call), ``manager.json`` (the task generator's chat) and the
+    step titles in ``checklist.json``. Never ``binding.json`` or a call log. The
+    page never fails on this table, so any error reads as no rows.
     """
     try:
-        binding = storage.load_binding(TaskPaths(task_dir))
+        return _build_transcript_rows(task_dir, steps)
     except Exception:
         return []
-    if binding is None:
-        return []
-    return [
-        SessionRow(
-            cwd=session.cwd,
-            provider=session.provider,
-            generation=session.current.n if session.current else None,
-            last_iteration=session.last_iteration,
-            current=session.cwd == binding.current_cwd,
-            href=_session_href(session),
+
+
+def _build_transcript_rows(task_dir: Path, steps: dict) -> list[TranscriptRow]:
+    titles: dict[str, str] = {}
+    for step_id, step in steps.items():
+        title = step.get("title") if isinstance(step, dict) else None
+        if isinstance(title, str) and title:
+            titles[step_id] = title
+
+    def changed(entry: LedgerEntry) -> tuple[tuple[str, str | None], ...]:
+        return tuple((step_id, titles.get(step_id)) for step_id in entry.steps_changed)
+
+    # The newest plan line, and the newest review line of each cwd. A review
+    # line from before sessions were per cwd has no cwd: every turn then ran in
+    # the workspace root, so it belongs to the root's row.
+    plan: LedgerEntry | None = None
+    newest: dict[str, LedgerEntry] = {}
+    for entry in storage.read_ledger_lenient(TaskPaths(task_dir)):
+        if entry.phase == "plan":
+            plan = entry
+        else:
+            key = entry.cwd or "."
+            newest.pop(key, None)  # keep the dict in order of each cwd's newest line
+            newest[key] = entry
+
+    rows: list[TranscriptRow] = []
+    manifest = manager.read_manifest(task_dir) or {}
+    generator = manifest.get("manager_session")
+    promoted = _stamp(manifest.get("promoted_at"))
+    if (isinstance(generator, str) and generator) or promoted is not None:
+        rows.append(
+            TranscriptRow(
+                kind="generation",
+                location="task generation",
+                updated=promoted,
+                steps=(),
+                links=(TranscriptLink("manager", _chat_href(generator)),),
+            )
         )
-        for session in binding.sessions.values()
-    ]
+    if plan is not None:
+        rows.append(
+            TranscriptRow(
+                kind="plan",
+                location="plan",
+                updated=_stamp(plan.at),
+                steps=changed(plan),
+                links=(TranscriptLink("operator", _chat_href(plan.operator_session)),),
+            )
+        )
+    for key, entry in newest.items():
+        rows.append(
+            TranscriptRow(
+                kind="cwd",
+                location=key,
+                updated=_stamp(entry.at),
+                steps=changed(entry),
+                links=(
+                    TranscriptLink("operator", _chat_href(entry.operator_session)),
+                    TranscriptLink("managed", _chat_href(entry.managed_session)),
+                ),
+            )
+        )
+    # Stable, so the generation row stays ahead of the plan row on a tie, and a
+    # row with no Updated sorts before every dated one.
+    rows.sort(key=lambda row: (row.updated is not None, row.updated or 0.0))
+    return rows
 
 
 @dataclass(frozen=True)
@@ -513,20 +500,12 @@ class TaskDetail:
     #: ``owner-remarks.jsonl`` -- a separate channel from the checklist's own
     #: ``remarks``, rendered under its own heading.
     owner_remarks: list[str] = field(default_factory=list)
-    #: Chat-viewer URL for the managed session itself (the live one), when the
-    #: lane's binding records a native session id.
-    managed_href: str | None = None
-    #: Chat-viewer URL for the newest operator call, when one was logged.
-    operator_href: str | None = None
-    #: Chat-viewer URL for the generate-task manager, when the lane was promoted
-    #: from a generation that recorded its session.
-    manager_href: str | None = None
     #: One line saying the lane's ``binding.json`` is in an older format this
     #: version does not read; None for a v3 binding or none at all.
     binding_note: str | None = None
-    #: One row per managed session (cwd) in the binding's order; empty when the
-    #: lane has none or its binding is in an older format.
-    sessions: list[SessionRow] = field(default_factory=list)
+    #: The Transcripts table, one row per place where work happened; empty when
+    #: the lane's records name none, so the page shows no table.
+    transcripts: list[TranscriptRow] = field(default_factory=list)
 
 
 def _task_provider(ws_path: Path, task_dir: Path) -> str:
@@ -733,11 +712,8 @@ def load_task(workspace: Path | str, slug: str) -> TaskDetail | None:
         active_step_ids=active_step_ids,
         step_artifacts=_step_artifacts(ws_path, task_dir, steps),
         owner_remarks=owner_remarks,
-        managed_href=_managed_transcript_href(task_dir),
-        operator_href=_operator_transcript_href(ws_path, slug, task_dir),
-        manager_href=_manager_transcript_href(task_dir),
         binding_note=binding_note,
-        sessions=_task_sessions(task_dir),
+        transcripts=_transcript_rows(task_dir, steps),
     )
 
 

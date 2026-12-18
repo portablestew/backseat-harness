@@ -5,9 +5,10 @@ import json
 import pytest
 from conftest import FakeProvider
 
+from backseat_harness import checklist as checklist_mod
 from backseat_harness import logs as logs_mod
 from backseat_harness import marker as marker_mod
-from backseat_harness import storage
+from backseat_harness import spawn, storage
 from backseat_harness.history import SessionInfo
 from backseat_harness.loop import OperatorReply, run_task
 from backseat_harness.models import (
@@ -3080,3 +3081,321 @@ def test_the_loop_releases_the_declared_log_after_each_operator_call(
     )
     assert held[0] is not None
     assert logs_mod.current() is None
+
+
+# --- the ledger line records the steps its call changed ------------------------------
+
+
+def _seed_checklist(paths, steps):
+    """Save a checklist the way the loop would: every step stamped by a merge."""
+    saved = checklist_mod.merge_update(checklist_mod.Checklist(), {"steps": steps}, now=1.0)
+    checklist_mod.save_checklist(paths.checklist, saved)
+
+
+def _raw_lines(paths):
+    """The ledger as written to disk, one dict per line."""
+    return [json.loads(x) for x in paths.ledger.read_text(encoding="utf-8").splitlines()]
+
+
+_BASE_STEPS = {
+    "a": {"title": "Alpha", "status": "pending"},
+    "b": {"title": "Bravo", "status": "pending"},
+    "c": {"title": "Charlie", "status": "pending"},
+    "d": {
+        "title": "Delta", "status": "pending", "notes": "n", "evidence": "e",
+        "artifacts": ["x.txt"], "model": "fast",
+    },
+}
+
+
+def _review_once(config, task, update):
+    """One review whose ``done`` verdict carries ``update``; return the line it wrote."""
+    from dataclasses import replace
+
+    slug, paths = task
+    config = replace(config, models={"fast": "fast-model", "slow": "slow-model"})
+    _seed_checklist(paths, _BASE_STEPS)
+    verdict = json.dumps({"verdict": "done", "checklist_update": {"steps": update}})
+
+    run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, lambda prompt: verdict,
+        first_prompt="go",
+    )
+
+    (entry,) = storage.read_ledger(paths)
+    (raw,) = _raw_lines(paths)
+    assert entry.phase == "review"
+    assert raw["steps_changed"] == list(entry.steps_changed)
+    return entry
+
+
+def test_the_review_line_lists_only_the_steps_the_call_changed(config, task):
+    entry = _review_once(config, task, {
+        "a": {"title": "Alpha", "status": "pending"},  # echoed back unchanged
+        "b": {"title": "Bravo, revised"},  # title change
+        "c": {"status": "active"},  # status change
+        "new": {"title": "New", "status": "pending"},  # added
+    })
+
+    assert entry.steps_changed == ("b", "c", "new")
+    saved = json.loads(task[1].checklist.read_text(encoding="utf-8"))["steps"]
+    assert saved["b"]["title"] == "Bravo, revised"
+    assert saved["c"]["status"] == "active"
+    assert set(saved) == {"a", "b", "c", "d", "new"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"title": "Delta, revised"},
+        {"status": "cancelled"},
+        {"notes": "n2"},
+        {"evidence": "e2"},
+        {"artifacts": ["y.txt"]},
+        {"model": "slow"},
+    ],
+    ids=["title", "status-cancelled", "notes", "evidence", "artifacts", "model"],
+)
+def test_a_change_to_any_one_step_field_lists_that_step(config, task, change):
+    entry = _review_once(config, task, {"d": change})
+
+    assert entry.steps_changed == ("d",)
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        dict(_BASE_STEPS["d"]),  # every field, unchanged
+        {"artifacts": ["x.txt"]},  # artifacts union with itself
+        {"title": "Delta"},
+        {},
+    ],
+    ids=["every-field", "artifacts-resent", "title-only", "empty-entry"],
+)
+def test_a_step_echoed_back_unchanged_is_not_listed(config, task, echo):
+    entry = _review_once(config, task, {"a": _BASE_STEPS["a"], "d": echo})
+
+    assert entry.steps_changed == ()
+
+
+@pytest.mark.parametrize("template", [False, True], ids=["saved-checklist", "fresh-lane-template"])
+def test_an_exhausted_plan_call_records_no_step_changes(config, task, template):
+    slug, paths = task
+    if template:
+        # A fresh lane: the plan call is shown the template, which is not on disk.
+        path = config.checklist_template_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"steps": {"t1": {"title": "T1", "status": "pending"}}}),
+            encoding="utf-8",
+        )
+    else:
+        _seed_checklist(paths, _BASE_STEPS)
+    before = json.loads(paths.checklist.read_text(encoding="utf-8"))
+    prompts: list[str] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        return "no json at all"
+
+    run_task(slug, config, FakeProvider(), _managed_runner_ok, operator_invoker)
+
+    assert len(prompts) == config.operator_retry_budget
+    (raw,) = _raw_lines(paths)
+    assert (raw["phase"], raw["verdict"]) == ("plan", "problem")
+    assert raw["steps_changed"] == []
+    assert json.loads(paths.checklist.read_text(encoding="utf-8")) == before
+
+
+def test_an_exhausted_review_call_records_no_step_changes(config, task):
+    from dataclasses import replace
+
+    slug, paths = task
+    config = replace(config, max_iterations=1)
+    _seed_checklist(paths, _BASE_STEPS)
+
+    run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, lambda prompt: "no json at all",
+        first_prompt="go",
+    )
+
+    (raw,) = _raw_lines(paths)
+    assert (raw["phase"], raw["verdict"]) == ("review", "problem")
+    assert raw["steps_changed"] == []
+    # The turn ran, so the line still names its chat.
+    assert raw["managed_session"] == "fake_history:sess-1"
+
+
+def test_a_plan_call_on_a_resumed_lane_diffs_against_the_saved_checklist(config, task):
+    slug, paths = task
+    _seed_checklist(paths, _BASE_STEPS)
+    storage.save_state(paths, TaskState(slug=slug, iteration=2))
+    update = {"steps": {
+        "a": {"status": "active"},
+        "b": {"title": "Bravo", "status": "pending"},  # echoed back unchanged
+        "n": {"title": "N", "status": "pending"},
+    }}
+    verdict = json.dumps({"verdict": "ask_human", "notes": "q", "checklist_update": update})
+
+    run_task(slug, config, FakeProvider(), _managed_runner_ok, lambda prompt: verdict)
+
+    (raw,) = _raw_lines(paths)
+    assert raw["phase"] == "plan"
+    assert raw["steps_changed"] == ["a", "n"]
+
+
+def test_every_ledger_line_gains_exactly_the_three_new_keys(config, task):
+    slug, paths = task
+    verdicts = iter([
+        json.dumps({
+            "verdict": "continue", "next": {"prompt": "step 2"},
+            "checklist_update": {"steps": {"s1": {"title": "S", "status": "active"}}},
+        }),
+        json.dumps({"verdict": "done"}),
+    ])
+
+    run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, lambda prompt: next(verdicts),
+        first_prompt="step 1",
+    )
+
+    previous = {
+        "at", "at_local", "phase", "model", "iteration", "generation", "cwd", "verdict",
+        "exit_code", "timed_out", "duration_s", "notes", "next", "owner_brief",
+    }
+    lines = _raw_lines(paths)
+    assert len(lines) == 2
+    for raw in lines:
+        assert set(raw) == previous | {"steps_changed", "operator_session", "managed_session"}
+    assert lines[0]["steps_changed"] == ["s1"]
+    assert lines[1]["steps_changed"] == []
+    # An invoker that reports no chat leaves the operator's session null.
+    assert [raw["operator_session"] for raw in lines] == [None, None]
+
+
+# --- the ledger line records the operator's chat ----------------------------------------
+
+
+def _reporting_operator(*calls):
+    """An operator invoker that reports its chat the way the real one does.
+
+    Each call is ``(native_id, reply)``; a ``None`` id reports nothing.
+    """
+    queue = iter(calls)
+
+    def invoke(prompt: str) -> str:
+        native_id, reply = next(queue)
+        if native_id is not None:
+            spawn.record_session("fake_history", native_id)
+        return reply
+
+    return invoke
+
+
+def test_each_ledger_line_names_the_operator_chat_of_its_own_call(config, task):
+    slug, paths = task
+    invoke = _reporting_operator(
+        ("op-plan", json.dumps({"verdict": "continue", "next": {"prompt": "go"}})),
+        ("op-1", json.dumps({"verdict": "done"})),
+    )
+
+    run_task(slug, config, FakeProvider(), _managed_runner_ok, invoke)
+
+    plan, review = _raw_lines(paths)
+    assert (plan["phase"], plan["operator_session"]) == ("plan", "fake_history:op-plan")
+    assert (review["phase"], review["operator_session"]) == ("review", "fake_history:op-1")
+
+
+@pytest.mark.parametrize(
+    ("second_id", "expected"),
+    [("a2", "fake_history:a2"), (None, None)],
+    ids=["second-attempt-records", "second-attempt-records-nothing"],
+)
+def test_a_re_asked_call_records_the_last_attempts_chat(config, task, second_id, expected):
+    slug, paths = task
+    _seed_checklist(paths, _BASE_STEPS)
+    accepted = json.dumps({
+        "verdict": "done",
+        "checklist_update": {"steps": {"b": {"title": "Bravo, revised"}}},
+    })
+    invoke = _reporting_operator(("a1", "no json at all"), (second_id, accepted))
+
+    run_task(slug, config, FakeProvider(), _managed_runner_ok, invoke, first_prompt="go")
+
+    (raw,) = _raw_lines(paths)
+    assert raw["verdict"] == "done"
+    assert raw["steps_changed"] == ["b"]
+    # Attempt 2 reporting nothing must not inherit attempt 1's chat.
+    assert raw["operator_session"] == expected
+
+
+def test_an_operator_that_reports_no_chat_leaves_the_key_null(config, task):
+    slug, paths = task
+    invoke = _reporting_operator(
+        (None, json.dumps({"verdict": "continue", "next": {"prompt": "step 2"}})),
+        (None, json.dumps({"verdict": "done"})),
+    )
+
+    result = run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, invoke, first_prompt="step 1"
+    )
+
+    assert result.status is TaskStatus.COMPLETE
+    assert storage.load_state(paths, slug).iteration == 2
+    lines = _raw_lines(paths)
+    assert [raw["verdict"] for raw in lines] == ["continue", "done"]
+    assert [raw["operator_session"] for raw in lines] == [None, None]
+
+
+@pytest.mark.parametrize("phase", ["plan", "review"])
+def test_an_exhausted_timed_out_call_keeps_the_last_attempts_chat(config, task, phase):
+    from dataclasses import replace
+
+    slug, paths = task
+    calls: list[str] = []
+
+    def invoke(prompt: str) -> str:
+        calls.append(prompt)
+        spawn.record_session("fake_history", "t1")
+        return OperatorReply("", timed_out=True)
+
+    if phase == "plan":
+        run_task(slug, config, FakeProvider(), _managed_runner_ok, invoke)
+    else:
+        run_task(
+            slug, replace(config, max_iterations=1), FakeProvider(), _managed_runner_ok,
+            invoke, first_prompt="go",
+        )
+
+    assert len(calls) == config.operator_retry_budget
+    (raw,) = _raw_lines(paths)
+    assert (raw["phase"], raw["verdict"]) == (phase, "problem")
+    assert raw["operator_session"] == "fake_history:t1"
+
+
+def test_the_session_recorder_is_cleared_when_the_run_returns(config, task):
+    slug, _ = task
+    seen: list[object] = []
+
+    def invoke(prompt: str) -> str:
+        seen.append(spawn._session_recorder.get())
+        return json.dumps({"verdict": "done"})
+
+    run_task(slug, config, FakeProvider(), _managed_runner_ok, invoke, first_prompt="go")
+
+    assert seen
+    assert all(recorder is not None for recorder in seen)  # live during the call
+    assert spawn._session_recorder.get() is None
+
+
+def test_the_session_recorder_is_cleared_when_the_invoker_raises(config, task):
+    slug, _ = task
+
+    def invoke(prompt: str) -> str:
+        assert spawn._session_recorder.get() is not None
+        raise RuntimeError("operator invoker blew up")
+
+    with pytest.raises(RuntimeError, match="operator invoker blew up"):
+        run_task(slug, config, FakeProvider(), _managed_runner_ok, invoke, first_prompt="go")
+
+    assert spawn._session_recorder.get() is None

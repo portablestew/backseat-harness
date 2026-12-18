@@ -137,6 +137,31 @@ def read_ledger(paths: TaskPaths) -> Iterator[LedgerEntry]:
             yield LedgerEntry.from_dict(json.loads(line))
 
 
+def read_ledger_lenient(paths: TaskPaths) -> list[LedgerEntry]:
+    """Every readable ledger line, in file order; ``[]`` when none can be read.
+
+    ``read_ledger`` raises on the first bad line, which is right for the loop:
+    a ledger it cannot trust must stop it. The task page only displays the
+    ledger, and the loop appends to it while the page is open, so a line that
+    will not parse (a torn write, a hand edit, an unknown verdict) is skipped
+    here, and so is a ledger that is missing or cannot be read at all.
+    """
+    try:
+        text = paths.ledger.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    entries: list[LedgerEntry] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entries.append(LedgerEntry.from_dict(json.loads(line)))
+        except Exception:  # noqa: BLE001 - one unreadable line must not hide the rest
+            continue
+    return entries
+
+
 def append_owner_remark(paths: TaskPaths, text: str, at: float | None = None) -> dict:
     """Append one owner remark to the lane's ``owner-remarks.jsonl``; return it.
 

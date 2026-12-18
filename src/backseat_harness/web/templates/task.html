@@ -108,39 +108,6 @@
     margin: 0.25rem 0 0;
     padding-left: 1.1rem;
   }
-  /* Transcript links: a quiet debug footer on a hairline rule. Muted at rest,
-     accent only under the pointer, so they stay visually below the content
-     sections -- these are diagnostic artifacts, not page content. */
-  .transcript-links {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 0.2rem 0.6rem;
-    margin: 0.75rem 0 0.25rem;
-    padding-top: 0.7rem;
-    border-top: 1px solid var(--border);
-    font-size: 0.8rem;
-  }
-  .transcript-links-label {
-    color: var(--muted);
-    font-weight: 600;
-  }
-  /* Blue like the task links in the workspace tables: unambiguously a link at
-     rest, underlined under the pointer. */
-  .transcript-links a {
-    color: var(--accent);
-    text-decoration: none;
-  }
-  .transcript-links a:hover {
-    color: var(--accent-hover);
-    text-decoration: underline;
-  }
-  /* Separator between links: its own element, not generated content on the
-     anchor, so it is never part of a link's click target or underlined on
-     hover -- it is punctuation, not something to click. */
-  .transcript-sep {
-    color: var(--border-hover);
-  }
 </style>
 
 <header class="chat-header task-header">
@@ -350,30 +317,30 @@
   {% endif %}
 </section>
 
-{% if task.sessions %}
+{% if task.transcripts %}
 <section>
-  <h4>Sessions</h4>
-  {# One managed chat chain per cwd. The transcript link opens the session's
-     newest chat in the shared viewer, carrying this page as the back target. #}
-  {% set sq = '?from=' ~ (('/ws/' ~ ws_id ~ '/tasks/' ~ task.slug) | urlencode) ~ '&label=' ~ (task.slug | urlencode) %}
-  <table class="data-table sessions-table">
+  <h4>Transcripts</h4>
+  {# One row per place where work happened. Built from the lane's ledger and
+     manager.json only; each chat opens in the shared viewer, carrying this
+     page as the back target. A chat the lane did not record shows its label
+     and a dash. #}
+  {% set q = '?from=' ~ (('/ws/' ~ ws_id ~ '/tasks/' ~ task.slug) | urlencode) ~ '&label=' ~ (task.slug | urlencode) %}
+  <table class="data-table">
     <thead>
       <tr>
-        <th>cwd</th>
-        <th>Provider</th>
-        <th>Generation</th>
-        <th>Last turn</th>
-        <th>Transcript</th>
+        <th>Location</th>
+        <th>Updated</th>
+        <th>Steps</th>
+        <th>Transcripts</th>
       </tr>
     </thead>
     <tbody>
-      {% for s in task.sessions %}
-      <tr{% if s.current %} class="current-session" aria-current="true"{% endif %}>
-        <td><code>{{ s.cwd }}</code>{% if s.current %} <span class="badge" data-status="active">current</span>{% endif %}</td>
-        <td>{{ s.provider }}</td>
-        <td>{% if s.generation is not none %}{{ s.generation }}{% else %}—{% endif %}</td>
-        <td>{% if s.last_iteration %}iteration {{ s.last_iteration }}{% else %}—{% endif %}</td>
-        <td>{% if s.href %}<a href="{{ s.href ~ sq }}">transcript</a>{% else %}—{% endif %}</td>
+      {% for row in task.transcripts %}
+      <tr>
+        <td>{% if row.kind == "cwd" %}<code>{{ row.location }}</code>{% else %}{{ row.location }}{% endif %}</td>
+        <td>{% if row.updated is not none %}{{ row.updated | format_datetime }}{% else %}—{% endif %}</td>
+        <td>{% if row.steps %}{% for step_id, title in row.steps %}<code{% if title %} title="{{ title }}"{% endif %}>{{ step_id }}</code>{% if not loop.last %} {% endif %}{% endfor %}{% else %}—{% endif %}</td>
+        <td>{% for link in row.links %}<div>{% if link.href %}<a href="{{ link.href ~ q }}">{{ link.label }}</a>{% else %}{{ link.label }} —{% endif %}</div>{% endfor %}</td>
       </tr>
       {% endfor %}
     </tbody>
@@ -390,20 +357,4 @@
   <p class="raw-link"><a href="/ws/{{ ws_id }}/files/.backseat/tasks/{{ task.slug }}/">.backseat/tasks/{{ task.slug }}</a></p>
 </section>
 
-{% if task.managed_href or task.operator_href or task.manager_href %}
-{# Each transcript opens in the shared chat viewer; carry this task page as the
-   back target so the viewer's back link returns here, not to the workspace. #}
-{% set q = '?from=' ~ (('/ws/' ~ ws_id ~ '/tasks/' ~ task.slug) | urlencode) ~ '&label=' ~ (task.slug | urlencode) %}
-{% set links = [] %}
-{% if task.managed_href %}{% set _ = links.append(('managed agent', task.managed_href ~ q)) %}{% endif %}
-{% if task.operator_href %}{% set _ = links.append(('operator', task.operator_href ~ q)) %}{% endif %}
-{% if task.manager_href %}{% set _ = links.append(('task generator', task.manager_href ~ q)) %}{% endif %}
-<div class="transcript-links" aria-label="Transcripts">
-  <span class="transcript-links-label">Transcripts</span>
-  {% for label, href in links %}
-  {% if not loop.first %}<span class="transcript-sep" aria-hidden="true">·</span>{% endif %}
-  <a href="{{ href }}">{{ label }}</a>
-  {% endfor %}
-</div>
-{% endif %}
 {% endblock %}

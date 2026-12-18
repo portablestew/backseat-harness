@@ -851,6 +851,29 @@ def test_switch_turn_spawns_and_ledgers_the_config_resolved_model(config, task):
     assert list(storage.read_ledger(paths))[-1].model == "cfg-model"
 
 
+def test_the_review_line_names_the_chat_under_the_provider_that_ran_the_turn(config, task):
+    """A switch turn opens a chat under the new CLI: its ledger key uses that CLI's
+    history name and the new chat's id, not the earlier chat's."""
+    slug, paths = task
+    config = replace(config, provider="other")
+    _seed(paths, _prior())
+    lookup = _lookup({"fake": FakeProvider(), "other": _OtherProvider()})
+
+    run_task(
+        slug, config, FakeProvider(), _ok, _verdicts('{"verdict":"done"}'),
+        first_prompt="go", provider_lookup=lookup,
+    )
+
+    (line,) = [json.loads(x) for x in paths.ledger.read_text(encoding="utf-8").splitlines()]
+    assert line["phase"] == "review"
+    assert line["managed_session"] == "other_history:sess-1"
+    # The earlier chat is still the first generation of the session, under its own CLI.
+    generations = storage.load_binding(paths).current_session.generations
+    assert [(g.provider, g.native_id) for g in generations] == [
+        ("fake", "ses_old"), ("other", "sess-1"),
+    ]
+
+
 # --- per-session provider switching -------------------------------------------------------
 
 _UA = "aaaaaaaa-0000-4000-8000-00000000000a"

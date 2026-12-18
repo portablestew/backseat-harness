@@ -453,3 +453,41 @@ def test_a_first_prompt_run_never_reads_the_template(config, monkeypatch):
 
     assert not any(title in p for p in operator.prompts for title in TITLES)
     assert _saved(paths)["steps"] == {}
+
+
+# --- the plan line's steps_changed on a fresh lane --------------------------------
+
+
+def _plan_line_steps(paths) -> list:
+    """The ``steps_changed`` of the one plan line, read from ``ledger.jsonl`` itself."""
+    lines = [json.loads(x) for x in paths.ledger.read_text(encoding="utf-8").splitlines()]
+    (line,) = lines
+    assert line["phase"] == "plan"
+    return line["steps_changed"]
+
+
+_ECHO_10 = {"title": "Research the budget guard", "status": "pending"}
+
+
+@pytest.mark.parametrize(
+    ("update", "expected"),
+    [
+        ({"10": _ECHO_10}, []),
+        ({"10": _ECHO_10, "20": {"status": "active"}}, ["20"]),
+        ({"10": _ECHO_10, "20": {"title": "Implement the guard, reworded"}}, ["20"]),
+        ({"10": _ECHO_10, "15": {"title": "Spike the guard", "status": "pending"}}, ["15"]),
+        ({}, []),
+    ],
+    ids=["echo-only", "status-change", "title-change", "added-step", "no-steps"],
+)
+def test_a_template_step_the_plan_verdict_echoes_back_is_not_listed(config, update, expected):
+    slug, paths = _lane(config)
+    _write_template(config, TEMPLATE)
+    operator = Operator([_ask({"steps": update})])
+
+    _run(config, slug, operator)
+
+    assert _plan_line_steps(paths) == expected
+    # The template reached the file all the same: an unmentioned step is saved but
+    # not a change this call made.
+    assert {"10", "20", "30"} <= set(_saved(paths)["steps"])

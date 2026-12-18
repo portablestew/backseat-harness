@@ -31,7 +31,7 @@ from backseat_harness import capture as capture_mod
 from backseat_harness import checklist as checklist_mod
 from backseat_harness import compact as compact_mod
 from backseat_harness import cwd as cwd_mod
-from backseat_harness import history, logs, progress, storage
+from backseat_harness import history, logs, progress, spawn, storage
 from backseat_harness import marker as marker_mod
 from backseat_harness import operator as op
 from backseat_harness.config import Config, TaskPaths
@@ -321,6 +321,15 @@ def run_task(
     # Whether the plan call just made ran out of attempts, so the plan-phase
     # persist knows its verdict is the loop's own `problem`, not the operator's.
     plan_exhausted = False
+    # The chat the operator call just made ran in, as ``provider:id``: what the
+    # ledger line of the verdict it produced records. Set by the recorder below
+    # while the invoker runs, and reset to None before every attempt, so it
+    # names the last attempt's chat and never an earlier one's.
+    operator_session: str | None = None
+
+    def record_operator_session(history_provider: str, native_id: str) -> None:
+        nonlocal operator_session
+        operator_session = f"{history_provider}:{native_id}"
 
     def starting_checklist() -> checklist_mod.Checklist:
         """The checklist the first plan call starts from.
@@ -363,7 +372,7 @@ def run_task(
         transcript_file: str | None,
         slot_warning: str | None = None,
     ) -> Verdict:
-        nonlocal slot_residue, plan_exhausted
+        nonlocal slot_residue, plan_exhausted, operator_session
         inputs = op.ReviewInputs(
             goal_prompt=goal,
             checklist=starting_checklist(),
@@ -429,7 +438,14 @@ def run_task(
                 f"{config.operator.timeout_s}s ceiling)"
             )
             guarded = _snapshot_guarded(paths)
-            text = operator_invoker(prompt)
+            # The invoker reports the chat it ran in through spawn's session
+            # recorder; installed for this call only, as the manager does.
+            operator_session = None
+            spawn.set_session_recorder(record_operator_session)
+            try:
+                text = operator_invoker(prompt)
+            finally:
+                spawn.set_session_recorder(None)
             # Restored before anything below can fail, so a log that cannot be
             # rewritten cannot leave an operator write on disk.
             touched = _restore_guarded(paths, guarded)
@@ -590,6 +606,7 @@ def run_task(
                 phase="plan", owner_brief=owner_brief,
                 base=None if plan_exhausted else starting_checklist(),
                 workspace_root=config.workspace_root,
+                operator_session=operator_session,
             )
         _report(verdict, binding, config.workspace_root)
         last_verdict = verdict.kind
@@ -860,6 +877,8 @@ def run_task(
                 phase="review",
                 model=_composed_model(spec.extra_args),
                 workspace_root=config.workspace_root,
+                managed_session=_session_key(provider, binding),
+                operator_session=operator_session,
             )
         _report(verdict, binding, config.workspace_root)
         last_verdict = verdict.kind
@@ -1257,6 +1276,8 @@ def _persist(
     owner_brief: str | None = None,
     base: checklist_mod.Checklist | None = None,
     workspace_root: Path | None = None,
+    operator_session: str | None = None,
+    managed_session: str | None = None,
 ) -> None:
     """Apply a verdict to disk. The harness is the only writer.
 
@@ -1283,6 +1304,12 @@ def _persist(
     the session key the verdict's value resolved to under ``workspace_root``,
     so one directory is always written the same way; None when the
     verdict set none.
+
+    The line also records ``steps_changed``, the step ids whose saved entry
+    differs from the one in the checklist the merge started from, and the two
+    chats the caller passes in: ``operator_session``, the operator call's, and
+    ``managed_session``, the reviewed turn's. They are recorded only; nothing
+    here reads them back.
     """
     current = base if base is not None else checklist_mod.load_checklist(paths.checklist)
     merged = checklist_mod.merge_update(current, verdict.checklist_update)
@@ -1304,8 +1331,41 @@ def _persist(
             phase=phase,
             model=model,
             owner_brief=owner_brief,
+            steps_changed=_changed_steps(current, merged),
+            operator_session=operator_session,
+            managed_session=managed_session,
         ),
     )
+
+
+def _changed_steps(
+    before: checklist_mod.Checklist, after: checklist_mod.Checklist
+) -> tuple[str, ...]:
+    """The ids of the steps whose entry in ``after`` differs from ``before``.
+
+    Whole step entries are compared, not their ``updated_at`` stamps: a stamp
+    can repeat across two writes and so miss a real change. ``merge_update``
+    leaves a step it did not change equal to the saved one, so an echoed step is
+    not listed. Ids come in ``after`` order.
+    """
+    return tuple(
+        step_id for step_id, step in after.steps.items() if before.steps.get(step_id) != step
+    )
+
+
+def _session_key(provider: Provider, binding: Binding) -> str | None:
+    """The chat-viewer key (``history_provider:native_id``) of the current session.
+
+    The id is the binding's resolved one, after ``_record_native`` applied its
+    fallbacks, so it is the chat the turn ran in and not just what the provider
+    reported. None when the current session has no generation yet or its
+    generation has no id: a link is only worth writing for a chat that exists.
+    """
+    session = binding.current_session
+    generation = session.current if session is not None else None
+    if generation is None or not generation.native_id:
+        return None
+    return f"{provider.history_provider}:{generation.native_id}"
 
 
 def _keyed_next(next_: Next | None, root: Path | None) -> Next | None:

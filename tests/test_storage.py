@@ -470,3 +470,116 @@ def test_a_ledger_line_carries_its_cwd_and_an_old_line_has_none(config):
     assert (written.cwd, written.next.cwd) == ("src/PkgA", "src/PkgA")
     # A line written before the field existed loads, with no cwd.
     assert before.cwd is None
+
+
+# --- steps_changed, operator_session and managed_session ---------------------------
+
+
+def test_ledger_round_trips_steps_and_chats(config):
+    paths = config.task_paths("t1")
+    storage.append_ledger(
+        paths,
+        LedgerEntry(
+            iteration=2, generation=1, verdict=VerdictKind.CONTINUE,
+            exit_code=0, timed_out=False, duration_s=1.0, cwd=".",
+            steps_changed=("3-ledger", "4-session"),
+            operator_session="kiro_ide_v2:sess_op", managed_session="kiro_ide_v2:sess_mg",
+        ),
+    )
+
+    (raw,) = [json.loads(x) for x in paths.ledger.read_text(encoding="utf-8").splitlines()]
+    assert raw["steps_changed"] == ["3-ledger", "4-session"]
+    assert raw["operator_session"] == "kiro_ide_v2:sess_op"
+    assert raw["managed_session"] == "kiro_ide_v2:sess_mg"
+    (entry,) = list(storage.read_ledger(paths))
+    assert entry.steps_changed == ("3-ledger", "4-session")
+    assert entry.operator_session == "kiro_ide_v2:sess_op"
+    assert entry.managed_session == "kiro_ide_v2:sess_mg"
+
+
+def test_a_line_written_before_the_three_fields_loads_with_none_of_them(config):
+    """An old line, as the harness wrote it before ``cwd`` too: it loads, and a
+    rewrite of it writes the new keys empty rather than inventing values."""
+    paths = config.task_paths("t1")
+    paths.ledger.parent.mkdir(parents=True, exist_ok=True)
+    paths.ledger.write_text(
+        '{"at": 1790664771.0, "at_local": "2026-09-29T10:00:00-07:00", "phase": "review", '
+        '"model": null, "iteration": 3, "generation": 1, "verdict": "continue", '
+        '"exit_code": 0, "timed_out": false, "duration_s": 1.0, "notes": "old", '
+        '"next_prompt": "step 2", "owner_brief": null, "reset_context": false}\n',
+        encoding="utf-8",
+    )
+
+    (entry,) = list(storage.read_ledger(paths))
+
+    assert entry.steps_changed == ()
+    assert entry.operator_session is None
+    assert entry.managed_session is None
+    written = entry.to_dict()
+    assert written["steps_changed"] == []
+    assert written["operator_session"] is None
+    assert written["managed_session"] is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["x", 5, [1, None], ["ok", 2], {"a": 1}, None],
+    ids=["string", "number", "non-strings", "mixed", "object", "null"],
+)
+def test_an_unreadable_steps_changed_reads_as_none_recorded(value):
+    line = {"iteration": 1, "verdict": "continue", "steps_changed": value}
+
+    assert LedgerEntry.from_dict(line).steps_changed == ()
+
+
+def test_an_empty_chat_key_reads_as_none():
+    line = {"iteration": 1, "verdict": "continue", "operator_session": "", "managed_session": ""}
+
+    entry = LedgerEntry.from_dict(line)
+
+    assert entry.operator_session is None
+    assert entry.managed_session is None
+
+
+# --- read_ledger_lenient: the task page's read of a ledger it must not fail on ---------
+
+
+def _ledger_text(*lines: str) -> str:
+    return "\n".join(lines) + "\n"
+
+
+def test_lenient_ledger_read_skips_every_kind_of_bad_line_and_keeps_the_rest(config):
+    paths = config.task_paths("t1")
+    paths.ledger.parent.mkdir(parents=True, exist_ok=True)
+    good = json.dumps({"iteration": 1, "verdict": "continue", "cwd": "."})
+    later = json.dumps({"iteration": 2, "verdict": "done", "cwd": "src/A"})
+    paths.ledger.write_text(
+        _ledger_text(
+            good,
+            "{not json at all",  # garbage
+            "[1, 2, 3]",  # JSON, but an array
+            json.dumps({"iteration": 9}),  # no verdict
+            json.dumps({"iteration": 9, "verdict": "no-such-verdict"}),
+            "",  # blank
+            later,
+        ),
+        encoding="utf-8",
+    )
+
+    entries = storage.read_ledger_lenient(paths)
+
+    assert [(e.iteration, e.verdict, e.cwd) for e in entries] == [
+        (1, VerdictKind.CONTINUE, "."),
+        (2, VerdictKind.DONE, "src/A"),
+    ]
+    # The loop's own reader still refuses the same file.
+    with pytest.raises(ValueError):
+        list(storage.read_ledger(paths))
+
+
+def test_lenient_ledger_read_of_a_missing_or_unreadable_ledger_is_empty(config):
+    paths = config.task_paths("t1")
+    assert storage.read_ledger_lenient(paths) == []  # no file, no lane directory
+
+    paths.ledger.mkdir(parents=True)  # a directory where the file should be
+    assert storage.read_ledger_lenient(paths) == []

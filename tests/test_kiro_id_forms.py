@@ -138,8 +138,16 @@ def test_a_generation_of_an_unregistered_provider_keeps_its_id_as_reported(works
     assert KIRO_ID in chat_search_service._lane_index(str(workspace))
 
 
-def test_the_sessions_table_links_a_kiro_session_by_the_stores_id(workspace: Path):
-    _kiro_lane(workspace)
+def test_the_transcripts_table_links_a_kiro_chat_by_the_stores_id(workspace: Path):
+    """A ledger key carries kiro's own ``sess_<uuid>``; the viewer URL carries the id in the
+    store's form, for the operator's chat and the managed turn's alike."""
+    lane = _kiro_lane(workspace)
+    line = {
+        "at": 1_000_000.0, "phase": "review", "iteration": 1, "generation": 1, "cwd": ".",
+        "verdict": "continue", "exit_code": 0, "timed_out": False, "duration_s": 1.0,
+        "operator_session": f"kiro_ide_v2:{KIRO_ID}", "managed_session": f"kiro_ide_v2:{KIRO_ID}",
+    }
+    (lane / "ledger.jsonl").write_text(json.dumps(line) + "\n", encoding="utf-8")
     with db.open_db() as conn:
         assert db.add_workspace(conn, workspace) is True
         ws_id = db._workspace_id(conn, workspace)
@@ -148,6 +156,7 @@ def test_the_sessions_table_links_a_kiro_session_by_the_stores_id(workspace: Pat
         page = client.get(f"/ws/{ws_id}/tasks/kiro-lane")
 
     assert page.status_code == 200, page.text
-    sessions = page.text.split("<h4>Sessions</h4>")[1].split("</table>")[0]
-    assert re.search(rf'<a href="/chat/kiro_ide_v2/{BARE}\?[^"]*">transcript</a>', sessions)
-    assert "sess_" not in sessions
+    table = page.text.split("<h4>Transcripts</h4>")[1].split("</table>")[0]
+    for label in ("operator", "managed"):
+        assert re.search(rf'<a href="/chat/kiro_ide_v2/{BARE}\?[^"]*">{label}</a>', table)
+    assert "sess_" not in table

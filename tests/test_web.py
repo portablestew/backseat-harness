@@ -1442,7 +1442,7 @@ def test_task_page_matches_the_polish_brief(workspace: Path):
     header-less Provider/Iteration/Generation/Reason table, a required-brief
     Run block with the in progress copy beside a 2/3 Status column,
     state-colored checklist capsules, no Logs section and no inline
-    transcript -- just the quiet transcript-link footer."""
+    transcript."""
     ws_id = _register_workspace(workspace)
     lane = workspace / ".backseat" / "tasks" / "polish-lane"
     lane.mkdir(parents=True)
@@ -1546,20 +1546,14 @@ def test_task_page_matches_the_polish_brief(workspace: Path):
     assert '<span class="badge" data-status="active">active</span>' in html
     assert '<span class="badge" data-status="blocked">blocked</span>' in html
 
-    # No Logs section and no inline transcript; only the quiet transcript-link
-    # footer, whose managed entry points at the live session in the chat viewer.
+    # No Logs section and no inline transcript, and the old footer is gone: the
+    # lane records no ledger, so there is no Transcripts table either, and the
+    # binding's session is not read for a link.
     assert "<h4>Logs</h4>" not in html
     assert "<h4>Transcript</h4>" not in html
-    assert 'class="transcript-links"' in html
-    assert '<a href="/chat/claude_code/sess-polish?from=' in html
-    # The links read as links: accent blue at rest, underlined under the pointer.
-    at_rest = html[html.index(".transcript-links a {") :]
-    at_rest = at_rest[: at_rest.index("}")]
-    assert "color: var(--accent)" in at_rest
-    assert "text-decoration: none" in at_rest
-    hover = html[html.index(".transcript-links a:hover {") :]
-    hover = hover[: hover.index("}")]
-    assert "text-decoration: underline" in hover
+    assert 'class="transcript-links"' not in html
+    assert "<h4>Transcripts</h4>" not in html
+    assert "/chat/" not in html
 
 
 def test_task_page_renders_owner_remarks(workspace: Path):
@@ -1833,7 +1827,7 @@ def _write_managed_lane(
 
 def test_task_page_renders_with_an_old_format_binding(workspace: Path):
     """A binding in the v2 shape is not read: the page still renders, says so in
-    one line, and has no managed-agent link or session rows."""
+    one line, and shows none of its ids."""
     ws_id = _register_workspace(workspace)
     lane = workspace / ".backseat" / "tasks" / "old-lane"
     lane.mkdir(parents=True)
@@ -1950,186 +1944,6 @@ def test_lane_index_covers_every_session(workspace: Path):
         "ses_root_2": lane,
         "ses_pkg_1": lane,
     }
-
-
-def test_task_page_lists_the_sessions(workspace: Path):
-    """One Sessions row per cwd with the current one marked and a transcript link per
-    session, and the page's own rows (Provider, Generation, managed agent) read the current
-    session, not the root's."""
-    ws_id = _register_workspace(workspace)
-    lane = workspace / ".backseat" / "tasks" / "multi-lane"
-    lane.mkdir(parents=True)
-    (lane / "goal.md").write_text("goal for multi-lane\n", encoding="utf-8")
-    uuids = {
-        ".": "11111111-0000-4000-8000-000000000001",
-        "src/PkgA": "22222222-0000-4000-8000-000000000002",
-        "src/PkgB": "33333333-0000-4000-8000-000000000003",
-    }
-    (lane / "binding.json").write_text(
-        json.dumps(
-            {
-                "v": 3,
-                "current": "src/PkgA",
-                "sessions": {
-                    ".": {
-                        "root_uuid": uuids["."],
-                        "provider": "opencode",
-                        "last_iteration": 1,
-                        "generations": [{"n": 1, "native_id": "ses_root", "provider": "opencode"}],
-                    },
-                    "src/PkgA": {
-                        "root_uuid": uuids["src/PkgA"],
-                        "provider": "claude",
-                        "last_iteration": 4,
-                        "generations": [
-                            {"n": 1, "native_id": "ses_a_old", "provider": "claude"},
-                            {"n": 2, "native_id": "ses_a_new", "provider": "claude"},
-                        ],
-                    },
-                    # A session that has not reported an id yet: a row, but no link.
-                    "src/PkgB": {
-                        "root_uuid": uuids["src/PkgB"],
-                        "provider": "opencode",
-                        "generations": [{"n": 1, "native_id": None, "provider": "opencode"}],
-                    },
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    with _client() as client:
-        page = client.get(f"/ws/{ws_id}/tasks/multi-lane")
-
-    assert page.status_code == 200, page.text
-    html = page.text
-    sessions = _section(html, "<h4>Sessions</h4>")
-    rows = re.findall(r"<tr[^>]*>.*?</tr>", sessions.split("<tbody>")[1], flags=re.S)
-    assert len(rows) == 3
-    root_row, a_row, b_row = rows
-    back = f"from=/ws/{ws_id}/tasks/multi-lane&amp;label=multi-lane"
-
-    # One row per cwd, in the binding's order; only the current one is marked.
-    assert "<code>.</code>" in root_row and "<code>src/PkgA</code>" in a_row
-    assert "<code>src/PkgB</code>" in b_row
-    assert 'aria-current="true"' in a_row and "current</span>" in a_row
-    for other in (root_row, b_row):
-        assert "aria-current" not in other and "current</span>" not in other
-    # Each row carries its own provider, newest generation and last turn.
-    assert re.search(r"<td>opencode</td>\s*<td>1</td>\s*<td>iteration 1</td>", root_row)
-    assert re.search(r"<td>claude</td>\s*<td>2</td>\s*<td>iteration 4</td>", a_row)
-    assert re.search(r"<td>opencode</td>\s*<td>1</td>\s*<td>—</td>", b_row)
-    # A transcript link per session that has an id: the newest generation's, in the viewer.
-    assert f'<a href="/chat/opencode/ses_root?{back}">transcript</a>' in root_row
-    assert f'<a href="/chat/claude_code/ses_a_new?{back}">transcript</a>' in a_row
-    assert "ses_a_old" not in sessions
-    assert "<a " not in b_row
-    # The page carries no session's root UUID.
-    assert not any(uuid in html for uuid in uuids.values())
-
-    # The Status table and the footer follow the current session (src/PkgA), not the root.
-    meta_start = html.index('<table class="task-meta">')
-    meta = html[meta_start : html.index("</table>", meta_start)]
-    assert re.search(r"<td>Provider</td>\s*<td>claude</td>", meta)
-    assert re.search(r"<td>Generation</td>\s*<td>2</td>", meta)
-    assert f'<a href="/chat/claude_code/ses_a_new?{back}">managed agent</a>' in html
-
-
-def test_task_page_lists_a_single_root_session(workspace: Path):
-    """A single-directory task has one row, the root, marked current."""
-    ws_id = _register_workspace(workspace)
-    _write_managed_lane(workspace, "solo-lane", native_id="ses_solo")
-
-    with _client() as client:
-        page = client.get(f"/ws/{ws_id}/tasks/solo-lane")
-
-    sessions = _section(page.text, "<h4>Sessions</h4>")
-    assert sessions.count("<code>") == 1 and "<code>.</code>" in sessions
-    assert 'aria-current="true"' in sessions
-    assert "/chat/opencode/ses_solo?" in sessions
-
-
-def test_task_page_managed_link_targets_the_live_session(workspace: Path):
-    """The task page links the managed agent to the regular chat viewer for the
-    lane's current session -- the live transcript, not a task-specific page."""
-    ws_id = _register_workspace(workspace)
-    _write_managed_lane(workspace, "talk-lane", native_id="ses_talk")
-
-    with _client() as client:
-        page = client.get(f"/ws/{ws_id}/tasks/talk-lane")
-
-    assert page.status_code == 200
-    # The link carries this task page as the viewer's back target.
-    assert (
-        f'<a href="/chat/opencode/ses_talk?from=/ws/{ws_id}/tasks/talk-lane'
-        f'&amp;label=talk-lane">managed agent</a>'
-    ) in page.text
-
-
-def test_task_page_links_operator_and_generator_transcripts(workspace: Path):
-    """The footer's operator link resolves the newest operator call from its log
-    (numeric iteration/attempt order), and the generator link comes from the
-    lane's ``manager.json`` provenance."""
-    ws_id = _register_workspace(workspace)
-    lane = workspace / ".backseat" / "tasks" / "linked-lane"
-    lane.mkdir(parents=True)
-    (lane / "goal.md").write_text("ship it\n", encoding="utf-8")
-    (lane / "binding.json").write_text(
-        json.dumps(
-            {
-                "v": 3,
-                "current": ".",
-                "sessions": {
-                    ".": {
-                        "root_uuid": _MARKER_ROOT_UUID,
-                        "provider": "opencode",
-                        "generations": [{"n": 1, "native_id": "ses_managed"}],
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    logs = lane / "logs"
-    logs.mkdir()
-    (logs / "iter-0002.operator.0.log").write_text("ses_old\n", encoding="utf-8")
-    # Attempt 10 is newer than attempt 9, though "10" sorts before "9".
-    (logs / "iter-0003.operator.9.log").write_text("ses_attempt9\n", encoding="utf-8")
-    (logs / "iter-0003.operator.10.log").write_text("ses_attempt10\n", encoding="utf-8")
-    (lane / "manager.json").write_text(
-        json.dumps({"manager_session": "claude_code:ses_mgr"}), encoding="utf-8"
-    )
-
-    with _client() as client:
-        page = client.get(f"/ws/{ws_id}/tasks/linked-lane")
-
-    assert page.status_code == 200, page.text
-    html = page.text
-    assert '<a href="/chat/opencode/ses_managed?from=' in html
-    assert '<a href="/chat/opencode/ses_attempt10?from=' in html
-    assert '<a href="/chat/claude_code/ses_mgr?from=' in html
-    assert html.index(">managed agent</a>") < html.index(">operator</a>")
-    assert html.index(">operator</a>") < html.index(">task generator</a>")
-    # The dot is its own element between the links -- never generated content on
-    # an anchor, which would put it inside a link's click target.
-    assert html.count('class="transcript-sep" aria-hidden="true">·</span>') == 2
-    assert 'a + a::before' not in html
-    assert html.index(">managed agent</a>") < html.index(">·</span>")
-    assert html.index(">·</span>") < html.index(">operator</a>")
-
-
-def test_task_page_footer_omits_missing_operator_and_generator_links(workspace: Path):
-    """A written lane has no operator log and no manager.json, so the footer
-    carries only the managed-agent link."""
-    ws_id = _register_workspace(workspace)
-    _write_managed_lane(workspace, "plain-lane", native_id="ses_plain")
-
-    with _client() as client:
-        html = client.get(f"/ws/{ws_id}/tasks/plain-lane").text
-
-    assert '<a href="/chat/opencode/ses_plain?from=' in html
-    assert ">operator</a>" not in html
-    assert "task generator" not in html
 
 
 _MARKED_TAG = '<script src="https://cdn.jsdelivr.net/npm/marked@18.1.1/lib/marked.umd.min.js"></script>'
@@ -5907,7 +5721,7 @@ def test_unhandled_error_leaves_its_traceback_in_the_daemon_log(
 def test_task_page_raw_link_opens_the_lane_directory(workspace: Path):
     """DoD 5 [D7]: a 'Raw files' section on the task page links to the lane's
     own directory (trailing slash) under the workspace-relative path as its
-    label, and sits above the Transcripts footer."""
+    label."""
     ws_id = _register_workspace(workspace)
     lane = workspace / ".backseat" / "tasks" / "raw-lane"
     lane.mkdir(parents=True)
@@ -5945,10 +5759,9 @@ def test_task_page_raw_link_opens_the_lane_directory(workspace: Path):
             ".backseat/tasks/raw-lane</a></p>" in page.text
         )
         assert page.text.count('class="raw-link"') == 1
-        # The section precedes the Transcripts footer, which closes the page.
+        # The section closes the page, after the last table.
         raw_i = page.text.index("<h4>Raw files</h4>")
         assert raw_i > page.text.rindex("</table>")
-        assert raw_i < page.text.index('class="transcript-links"')
 
         listing = client.get(href)
         assert listing.status_code == 200
@@ -6018,8 +5831,8 @@ def _write_planned_lane(workspace: Path, slug: str) -> Path:
 
 
 def test_task_page_renders_a_lane_with_no_sessions_yet(workspace: Path):
-    """A planned lane has no session: the page renders with no Sessions table and no
-    managed-agent link, and the Generation row reads 1."""
+    """A planned lane has no session: the page renders with no Sessions table, no
+    managed-agent link and no Transcripts table, and the Generation row reads 1."""
     ws_id = _register_workspace(workspace)
     _write_planned_lane(workspace, "planned-lane")
 
@@ -6028,6 +5841,7 @@ def test_task_page_renders_a_lane_with_no_sessions_yet(workspace: Path):
 
     assert page.status_code == 200, page.text
     assert "Sessions" not in page.text
+    assert "<h4>Transcripts</h4>" not in page.text
     assert "managed agent" not in page.text
     assert "older format" not in page.text
     meta_start = page.text.index('<table class="task-meta">')
@@ -6045,3 +5859,566 @@ def test_lane_index_holds_nothing_for_a_lane_with_no_sessions(workspace: Path):
 
     lane = workspace / ".backseat" / "tasks" / "live-lane"
     assert _lane_index(str(workspace)) == {_MARKER_ROOT_UUID: lane, "ses_live": lane}
+
+
+# --- the Transcripts table ------------------------------------------------------------
+#
+# One table replaces the Sessions table and the flat link row. Every test builds the
+# lane from files and reads the page back; assertions about ids, steps and links are
+# made on the Transcripts section, since step ids also appear in the Checklist table.
+
+_TR = "tr-lane"
+
+
+def _fmt(ts: float) -> str:
+    """What the page's ``format_datetime`` shows for ``ts``."""
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+
+
+def _ledger_line(**fields) -> dict:
+    """A ledger line as the loop writes it today; ``fields`` override."""
+    line = {
+        "at": 100.0, "phase": "review", "model": None, "iteration": 1, "generation": 1,
+        "cwd": ".", "verdict": "continue", "exit_code": 0, "timed_out": False,
+        "duration_s": 1.0, "notes": "", "next": None, "owner_brief": None,
+        "steps_changed": [], "operator_session": None, "managed_session": None,
+    }
+    line.update(fields)
+    return line
+
+
+def _old_ledger_line(**fields) -> dict:
+    """A line written before ``steps_changed`` and the two chats existed."""
+    line = _ledger_line(**fields)
+    for key in ("steps_changed", "operator_session", "managed_session"):
+        line.pop(key)
+    return line
+
+
+def _plan_line(**fields) -> dict:
+    return _ledger_line(phase="plan", cwd=None, **fields)
+
+
+def _write_transcripts_lane(
+    workspace: Path,
+    slug: str = _TR,
+    *,
+    ledger: list[dict] | None = None,
+    raw_ledger: str | None = None,
+    manager: object = None,
+    steps: dict | None = None,
+) -> Path:
+    """A lane holding only what the Transcripts table reads: a ledger from a list of
+    dicts (or raw text), an optional ``manager.json`` (a dict, or raw text) and the
+    checklist's steps."""
+    lane = workspace / ".backseat" / "tasks" / slug
+    lane.mkdir(parents=True, exist_ok=True)
+    (lane / "goal.md").write_text(f"goal for {slug}\n", encoding="utf-8")
+    if ledger is not None:
+        raw_ledger = "".join(json.dumps(line) + "\n" for line in ledger)
+    if raw_ledger is not None:
+        (lane / "ledger.jsonl").write_text(raw_ledger, encoding="utf-8")
+    if manager is not None:
+        text = manager if isinstance(manager, str) else json.dumps(manager)
+        (lane / "manager.json").write_text(text, encoding="utf-8")
+    if steps is not None:
+        (lane / "checklist.json").write_text(
+            json.dumps({"steps": steps, "remarks": []}), encoding="utf-8"
+        )
+    return lane
+
+
+def _task_page(workspace: Path, slug: str = _TR) -> tuple[int, str]:
+    """``(ws_id, html)`` of the lane's task page, which must answer 200."""
+    with db.open_db() as conn:
+        db.add_workspace(conn, workspace)  # False when an earlier call registered it
+        ws_id = db._workspace_id(conn, workspace)
+    assert ws_id is not None
+    with _client() as client:
+        page = client.get(f"/ws/{ws_id}/tasks/{slug}")
+    assert page.status_code == 200, page.text
+    return ws_id, page.text
+
+
+def _transcripts(html: str) -> str:
+    return _section(html, "<h4>Transcripts</h4>")
+
+
+def _tr_rows(section: str) -> list[list[str]]:
+    """The table's body rows, each as its list of cell contents."""
+    body = section.split("<tbody>")[1]
+    return [
+        re.findall(r"<td>(.*?)</td>", row, flags=re.S)
+        for row in re.findall(r"<tr>.*?</tr>", body, flags=re.S)
+    ]
+
+
+def _back(ws_id: int, slug: str = _TR) -> str:
+    return f"?from=/ws/{ws_id}/tasks/{slug}&amp;label={slug}"
+
+
+def test_transcripts_single_cwd(workspace: Path):
+    """W1: a goals-file task that ran in one directory shows the generation, plan and
+    root rows, in time order, each with its own links, steps and time."""
+    _write_transcripts_lane(
+        workspace,
+        manager={"promoted_at": 1_000_000.0, "manager_session": "fake_history:mgr"},
+        ledger=[
+            _plan_line(
+                at=2_000_000.0, operator_session="fake_history:op-plan", steps_changed=["s1"]
+            ),
+            _ledger_line(
+                at=3_000_000.0, cwd=".", operator_session="fake_history:op-1",
+                managed_session="fake_history:m-1", steps_changed=["s1", "s2"],
+            ),
+        ],
+    )
+
+    ws_id, html = _task_page(workspace)
+
+    section = _transcripts(html)
+    assert re.findall(r"<th>(.*?)</th>", section) == [
+        "Location", "Updated", "Steps", "Transcripts"
+    ]
+    back = _back(ws_id)
+    generation, plan, root = _tr_rows(section)
+    assert [generation[0], plan[0], root[0]] == ["task generation", "plan", "<code>.</code>"]
+    assert [generation[1], plan[1], root[1]] == [
+        _fmt(1_000_000.0), _fmt(2_000_000.0), _fmt(3_000_000.0)
+    ]
+    assert generation[2] == "—"
+    assert plan[2] == "<code>s1</code>"
+    assert root[2] == "<code>s1</code> <code>s2</code>"
+    assert generation[3] == f'<div><a href="/chat/fake_history/mgr{back}">manager</a></div>'
+    assert plan[3] == f'<div><a href="/chat/fake_history/op-plan{back}">operator</a></div>'
+    assert root[3] == (
+        f'<div><a href="/chat/fake_history/op-1{back}">operator</a></div>'
+        f'<div><a href="/chat/fake_history/m-1{back}">managed</a></div>'
+    )
+
+
+def test_transcripts_two_cwds(workspace: Path):
+    """W2: one row per cwd, each from that cwd's newest review line only."""
+    _write_transcripts_lane(
+        workspace,
+        ledger=[
+            _ledger_line(
+                at=1_000_000.0, cwd=".", operator_session="fake_history:op-a",
+                managed_session="fake_history:m-a", steps_changed=["old-step"],
+            ),
+            _ledger_line(
+                at=2_000_000.0, cwd=".", operator_session="fake_history:op-b",
+                managed_session="fake_history:m-b", steps_changed=["s2"],
+            ),
+            _ledger_line(
+                at=3_000_000.0, cwd="src/PkgA", operator_session="fake_history:op-c",
+                managed_session="fake_history:m-c", steps_changed=["s3", "s4"],
+            ),
+        ],
+    )
+
+    ws_id, html = _task_page(workspace)
+
+    section = _transcripts(html)
+    back = _back(ws_id)
+    root, pkg = _tr_rows(section)
+    assert (root[0], pkg[0]) == ("<code>.</code>", "<code>src/PkgA</code>")
+    # The root row is the newer of its two lines, not the first.
+    assert root[1] == _fmt(2_000_000.0)
+    assert pkg[1] == _fmt(3_000_000.0)
+    assert root[2] == "<code>s2</code>"
+    assert pkg[2] == "<code>s3</code> <code>s4</code>"
+    assert f'href="/chat/fake_history/op-b{back}"' in root[3]
+    assert f'href="/chat/fake_history/m-b{back}"' in root[3]
+    assert f'href="/chat/fake_history/op-c{back}"' in pkg[3]
+    assert f'href="/chat/fake_history/m-c{back}"' in pkg[3]
+    # The superseded line contributes nothing.
+    for gone in ("op-a", "m-a", "old-step"):
+        assert gone not in section
+
+
+def test_transcripts_generation_row(workspace: Path):
+    """W3: a promoted lane has a generation row with the generator's chat; a hand-written
+    lane has none; a manifest with a chat and no time still gives a row, first."""
+    _write_transcripts_lane(
+        workspace, "promoted",
+        manager={"manager_session": "claude_code:ses_mgr", "promoted_at": 1_000_000.0},
+        ledger=[_ledger_line(at=2_000_000.0)],
+    )
+    ws_id, html = _task_page(workspace, "promoted")
+    generation, _root = _tr_rows(_transcripts(html))
+    assert generation[0] == "task generation"
+    assert generation[1] == _fmt(1_000_000.0)
+    assert generation[2] == "—"
+    assert generation[3] == (
+        f'<div><a href="/chat/claude_code/ses_mgr{_back(ws_id, "promoted")}">manager</a></div>'
+    )
+
+    _write_transcripts_lane(workspace, "by-hand", ledger=[_ledger_line()])
+    _, html = _task_page(workspace, "by-hand")
+    assert "task generation" not in html
+    assert "manager</a>" not in html
+
+    _write_transcripts_lane(
+        workspace, "no-time", manager={"manager_session": "claude_code:ses_mgr"},
+        ledger=[_ledger_line(at=2_000_000.0)],
+    )
+    _, html = _task_page(workspace, "no-time")
+    first, second = _tr_rows(_transcripts(html))
+    assert (first[0], first[1]) == ("task generation", "—")
+    assert second[0] == "<code>.</code>"
+
+
+def test_transcripts_plan_row_is_newest_plan(workspace: Path):
+    """W4: of two plan calls only the newer one's chat and steps are shown."""
+    _write_transcripts_lane(
+        workspace,
+        ledger=[
+            _plan_line(
+                at=1_000_000.0, operator_session="fake_history:op-old", steps_changed=["old-s"]
+            ),
+            _plan_line(
+                at=2_000_000.0, operator_session="fake_history:op-new", steps_changed=["new-s"]
+            ),
+        ],
+    )
+
+    _, html = _task_page(workspace)
+
+    section = _transcripts(html)
+    (plan,) = _tr_rows(section)
+    assert plan[0] == "plan" and plan[1] == _fmt(2_000_000.0)
+    assert plan[2] == "<code>new-s</code>"
+    assert "op-new" in plan[3]
+    assert "op-old" not in section and "old-s" not in section
+
+
+def test_transcripts_old_ledger_lines(workspace: Path):
+    """W5: a ledger from before the three fields renders its plan and root rows, every
+    steps cell and every chat reading as a dash, and no link."""
+    _write_transcripts_lane(
+        workspace,
+        ledger=[
+            _old_ledger_line(phase="plan", cwd=None, at=1_000_000.0),
+            _old_ledger_line(cwd=None, at=2_000_000.0),
+            _old_ledger_line(cwd=".", at=3_000_000.0),
+        ],
+    )
+
+    _, html = _task_page(workspace)
+
+    section = _transcripts(html)
+    plan, root = _tr_rows(section)
+    assert (plan[0], root[0]) == ("plan", "<code>.</code>")
+    assert (plan[1], root[1]) == (_fmt(1_000_000.0), _fmt(3_000_000.0))
+    assert (plan[2], root[2]) == ("—", "—")
+    assert plan[3] == "<div>operator —</div>"
+    assert root[3] == "<div>operator —</div><div>managed —</div>"
+    assert 'href="/chat/' not in section
+
+
+def test_transcripts_null_cwd_joins_root_row(workspace: Path):
+    """W6: review lines with no cwd are the root's: one root row, defined by whichever
+    line is newest."""
+    _write_transcripts_lane(
+        workspace, "only-old",
+        ledger=[_old_ledger_line(cwd=None, at=1_000_000.0), _old_ledger_line(cwd=None)],
+    )
+    _, html = _task_page(workspace, "only-old")
+    section = _transcripts(html)
+    assert section.count("<code>.</code>") == 1 and len(_tr_rows(section)) == 1
+
+    _write_transcripts_lane(
+        workspace, "new-last",
+        ledger=[
+            _old_ledger_line(cwd=None, at=1_000_000.0),
+            _ledger_line(
+                cwd=".", at=2_000_000.0, managed_session="fake_history:m-new",
+                steps_changed=["s9"],
+            ),
+        ],
+    )
+    _, html = _task_page(workspace, "new-last")
+    (root,) = _tr_rows(_transcripts(html))
+    assert root[0] == "<code>.</code>" and root[1] == _fmt(2_000_000.0)
+    assert "m-new" in root[3] and root[2] == "<code>s9</code>"
+
+    _write_transcripts_lane(
+        workspace, "old-last",
+        ledger=[
+            _ledger_line(cwd=".", at=1_000_000.0, managed_session="fake_history:m-new"),
+            _old_ledger_line(cwd=None, at=2_000_000.0),
+        ],
+    )
+    _, html = _task_page(workspace, "old-last")
+    (root,) = _tr_rows(_transcripts(html))
+    assert root[1] == _fmt(2_000_000.0)
+    assert "m-new" not in root[3] and root[3].count("—") == 2
+
+
+def test_transcripts_sorted_by_updated(workspace: Path):
+    """W7: rows run oldest Updated first whatever the file order; a generation time after
+    the plan's puts that row after it; a generation row with no time is first."""
+    gen = {"manager_session": "fake_history:mgr"}
+    ledger = [
+        _ledger_line(cwd=".", at=4_000_000.0),
+        _plan_line(at=2_000_000.0),
+        _ledger_line(cwd="A", at=3_000_000.0),
+    ]
+    _write_transcripts_lane(
+        workspace, "in-order", manager={**gen, "promoted_at": 1_000_000.0}, ledger=ledger
+    )
+    _, html = _task_page(workspace, "in-order")
+    assert [r[0] for r in _tr_rows(_transcripts(html))] == [
+        "task generation", "plan", "<code>A</code>", "<code>.</code>"
+    ]
+
+    _write_transcripts_lane(
+        workspace, "gen-late", manager={**gen, "promoted_at": 3_500_000.0}, ledger=ledger
+    )
+    _, html = _task_page(workspace, "gen-late")
+    assert [r[0] for r in _tr_rows(_transcripts(html))] == [
+        "plan", "<code>A</code>", "task generation", "<code>.</code>"
+    ]
+
+    _write_transcripts_lane(workspace, "gen-undated", manager=gen, ledger=ledger)
+    _, html = _task_page(workspace, "gen-undated")
+    assert [r[0] for r in _tr_rows(_transcripts(html))][0] == "task generation"
+
+
+@pytest.mark.parametrize(
+    ("lane", "rows"),
+    [
+        ({}, []),
+        (
+            {
+                "raw_ledger": json.dumps(_ledger_line(cwd=".", at=1_000_000.0))
+                + "\n{this line is garbage\n"
+                + json.dumps(_ledger_line(cwd="A", at=2_000_000.0))
+                + "\n"
+            },
+            [("<code>.</code>", _fmt(1_000_000.0)), ("<code>A</code>", _fmt(2_000_000.0))],
+        ),
+        (
+            {"ledger": [_ledger_line(at=1_000_000.0)], "manager": "{not json"},
+            [("<code>.</code>", _fmt(1_000_000.0))],
+        ),
+        (
+            {"ledger": [_ledger_line(at=1_000_000.0)], "manager": "[1, 2]"},
+            [("<code>.</code>", _fmt(1_000_000.0))],
+        ),
+        (
+            {"ledger": [_ledger_line(at=1_000_000.0)], "manager": {"promoted_at": "x"}},
+            [("<code>.</code>", _fmt(1_000_000.0))],
+        ),
+        (
+            {"ledger": [_ledger_line(at=1_000_000.0)], "manager": {"manager_session": 7}},
+            [("<code>.</code>", _fmt(1_000_000.0))],
+        ),
+        (
+            {"ledger": [_ledger_line(at=1e30)]},
+            [("<code>.</code>", "—")],
+        ),
+        (
+            {"ledger": [_ledger_line(at=float("nan"))]},
+            [("<code>.</code>", "—")],
+        ),
+        (
+            {"ledger": [_plan_line(at=float("inf"))]},
+            [("plan", "—")],
+        ),
+        (
+            {
+                "ledger": [_ledger_line(at=1_000_000.0)],
+                "manager": {"manager_session": "fake_history:mgr", "promoted_at": 1e30},
+            },
+            [("task generation", "—"), ("<code>.</code>", _fmt(1_000_000.0))],
+        ),
+    ],
+    ids=[
+        "no-ledger", "garbage-line-between-good-lines", "manager-invalid-json",
+        "manager-array", "promoted-at-string", "manager-session-not-a-string",
+        "at-1e30", "at-nan", "plan-at-inf", "promoted-at-1e30",
+    ],
+)
+def test_transcripts_never_fail_the_page(workspace: Path, lane, rows):
+    """W8: whatever the lane's records hold, the page answers 200 with its other sections,
+    and the table shows the rows that could be read, a time it cannot format as a dash."""
+    _write_transcripts_lane(workspace, **lane)
+
+    _, html = _task_page(workspace)
+
+    assert "<h4>Goal</h4>" in html and "<h4>Raw files</h4>" in html
+    if not rows:
+        assert "<h4>Transcripts</h4>" not in html
+        return
+    assert [(r[0], r[1]) for r in _tr_rows(_transcripts(html))] == rows
+
+
+def test_transcripts_survive_a_ledger_that_is_a_directory(workspace: Path):
+    """W8: a ledger path that cannot be read as a file reads as no ledger."""
+    lane = _write_transcripts_lane(workspace)
+    (lane / "ledger.jsonl").mkdir()
+
+    _, html = _task_page(workspace)
+
+    assert "<h4>Raw files</h4>" in html and "<h4>Transcripts</h4>" not in html
+
+
+def test_transcripts_without_a_checklist_file_show_ids_without_titles(workspace: Path):
+    """W8: no checklist.json: the rows still render, and no step carries a title."""
+    _write_transcripts_lane(workspace, ledger=[_ledger_line(steps_changed=["s1"])])
+
+    _, html = _task_page(workspace)
+
+    section = _transcripts(html)
+    assert _tr_rows(section)[0][2] == "<code>s1</code>"
+    assert "title=" not in section
+
+
+@pytest.mark.parametrize("key", ["garbage", ":x", "p:"])
+def test_transcripts_unresolvable_key(workspace: Path, key: str):
+    """W9: a chat key that names no chat shows its label and a dash, never a link."""
+    _write_transcripts_lane(
+        workspace, ledger=[_ledger_line(operator_session=key, managed_session=key)]
+    )
+
+    _, html = _task_page(workspace)
+
+    (root,) = _tr_rows(_transcripts(html))
+    assert root[3] == "<div>operator —</div><div>managed —</div>"
+    assert "<a " not in root[3]
+
+
+def _write_binding_and_logs_lane(workspace: Path, *, generator: bool = False) -> Path:
+    """A lane that the old page rendered a Sessions table and a link footer for: a v3
+    binding with two sessions and native ids, an operator call log holding an id, and
+    a ledger in the shape written before the three fields."""
+    lane = _write_two_session_lane(workspace, _TR)
+    (lane / "logs").mkdir()
+    (lane / "logs" / "iter-0001.operator.1.log").write_text("ses_oplog\n", encoding="utf-8")
+    manifest = {"manager_session": "claude_code:ses_mgr"} if generator else {"status": "promoted"}
+    (lane / "manager.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (lane / "ledger.jsonl").write_text(
+        json.dumps(_old_ledger_line(phase="plan", cwd=None, at=1_000_000.0))
+        + "\n"
+        + json.dumps(_old_ledger_line(cwd=".", at=2_000_000.0))
+        + "\n",
+        encoding="utf-8",
+    )
+    return lane
+
+
+def test_transcripts_ignore_binding_and_logs(workspace: Path):
+    """W10: the table is built from the ledger alone: a binding's native ids and an
+    operator call log are never a source for a link."""
+    _write_binding_and_logs_lane(workspace)
+
+    _, html = _task_page(workspace)
+
+    section = _transcripts(html)
+    assert [row[0] for row in _tr_rows(section)] == ["plan", "<code>.</code>"]
+    assert "/chat/" not in section
+    for native_id in ("ses_root_1", "ses_root_2", "ses_pkg_1", "ses_oplog"):
+        assert native_id not in html
+
+
+def test_transcripts_back_target_and_escaping(workspace: Path):
+    """W11: every link carries this page as the viewer's back target; step ids and titles
+    are escaped; a step the checklist knows carries its title, an unknown one none."""
+    _write_transcripts_lane(
+        workspace,
+        steps={"known": {"title": 'A "quoted" <b>title</b>', "status": "done"}},
+        manager={"manager_session": "fake_history:mgr"},
+        ledger=[
+            _plan_line(operator_session="fake_history:op-plan"),
+            _ledger_line(
+                operator_session="fake_history:op-1", managed_session="fake_history:m-1",
+                steps_changed=["known", "ghost", "<script>"],
+            ),
+        ],
+    )
+
+    ws_id, html = _task_page(workspace)
+
+    section = _transcripts(html)
+    hrefs = re.findall(r'<a href="([^"]+)"', section)
+    assert len(hrefs) == 4
+    assert all(href.endswith(_back(ws_id)) for href in hrefs), hrefs
+    root = _tr_rows(section)[-1]
+    assert root[2] == (
+        '<code title="A &#34;quoted&#34; &lt;b&gt;title&lt;/b&gt;">known</code> '
+        "<code>ghost</code> <code>&lt;script&gt;</code>"
+    )
+    assert "<script>" not in section
+
+
+def test_transcripts_no_sessions_leftovers(workspace: Path):
+    """W12: on a lane the old page gave a Sessions table and a link footer, none of that
+    markup is left, and the table carries no current mark, provider or generation."""
+    _write_binding_and_logs_lane(workspace, generator=True)
+
+    _, html = _task_page(workspace)
+
+    for gone in (
+        "<h4>Sessions</h4>", 'class="transcript-links"', "transcript-sep", "sessions-table",
+        "current-session",
+    ):
+        assert gone not in html, gone
+    section = _transcripts(html)
+    for gone in ('data-status="active"', "current", "Provider", "Generation"):
+        assert gone not in section, gone
+
+
+def test_transcripts_position(workspace: Path):
+    """W13: the table sits where Sessions did: after Checklist, before Raw files, and
+    nothing follows the Raw files section."""
+    _write_transcripts_lane(
+        workspace,
+        steps={"s1": {"title": "One", "status": "done"}},
+        ledger=[_ledger_line(steps_changed=["s1"])],
+    )
+
+    _, html = _task_page(workspace)
+
+    checklist = html.index("<h4>Checklist</h4>")
+    table = html.index("<h4>Transcripts</h4>")
+    raw = html.index("<h4>Raw files</h4>")
+    assert checklist < table < raw
+    tail = html[html.index("</section>", raw) + len("</section>") :]
+    assert "<section" not in tail and "<h4>" not in tail and "<table" not in tail
+
+
+def test_task_template_renders_without_transcripts_field(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """W14: the running daemon reloads this template from disk but still holds the old
+    TaskDetail, which has no ``transcripts``. The page must render, without the table."""
+    ws_id = _register_workspace(workspace)
+    _write_transcripts_lane(
+        workspace, "guard-lane",
+        steps={"1-done": {"title": "Done", "status": "done", "evidence": "evidence text"}},
+        ledger=[_ledger_line(steps_changed=["1-done"])],
+    )
+    task_obj = _pre_change_task(
+        {"1-done": {"title": "Done", "status": "done", "evidence": "evidence text"}}
+    )
+    assert not hasattr(task_obj, "transcripts") and not hasattr(task_obj, "sessions")
+    monkeypatch.setattr(task_service, "load_task", lambda ws_path, slug: task_obj)
+
+    with _server_error_client() as client:
+        resp = client.get(f"/ws/{ws_id}/tasks/guard-lane")
+
+    assert resp.status_code == 200, resp.text
+    assert "evidence text" in resp.text
+    assert "<h4>Transcripts</h4>" not in resp.text
+    assert "<h4>Raw files</h4>" in resp.text
+
+
+def test_transcripts_hidden_when_the_ledger_holds_no_readable_line(workspace: Path):
+    """W15: nothing to show means no section, not an empty table."""
+    _write_transcripts_lane(workspace, raw_ledger="garbage\n[1]\n{}\n")
+
+    _, html = _task_page(workspace)
+
+    assert "<h4>Transcripts</h4>" not in html and "Transcripts" not in html
