@@ -42,7 +42,7 @@ _CONTENT_TYPES = {
     ".markdown": "text/plain; charset=utf-8",
     ".py": "text/plain; charset=utf-8",
     ".pyw": "text/plain; charset=utf-8",
-    ".jsonl": "text/plain; charset=utf-8",
+    ".jsonl": "application/json",
     ".ndjson": "text/plain; charset=utf-8",
     ".log": "text/plain; charset=utf-8",
     ".txt": "text/plain; charset=utf-8",

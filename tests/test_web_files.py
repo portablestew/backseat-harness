@@ -114,7 +114,7 @@ def test_directory_listing_links_to_its_parent(workspace: Path):
         ("notes.markdown", "text/plain; charset=utf-8"),
         # The text-source classes a reviewer clicks from a raw listing.
         ("app.py", "text/plain; charset=utf-8"),
-        ("ledger.jsonl", "text/plain; charset=utf-8"),
+        ("ledger.jsonl", "application/json"),
         ("run.log", "text/plain; charset=utf-8"),
         ("config.toml", "text/plain; charset=utf-8"),
         ("notes.txt", "text/plain; charset=utf-8"),
