@@ -112,6 +112,8 @@ backseat-harness run <slug> "goal"         # create and drive a task
 backseat-harness run <slug> "brief"        # resume with an instruction for this run
 backseat-harness takeover <slug>           # drive the managed session yourself, then resume
 backseat-harness generate-task <provider>:<conversation_id>   # task from a chat
+backseat-harness generate-task --goals-file <path>            # task from a requirements document
+# .backseat/checklist-template.json: optional steps a new task's first plan starts from
 backseat-harness status <slug>
 backseat-harness list
 ```
@@ -136,6 +138,15 @@ uv sync
 uv run ruff check .
 uv run pytest
 ```
+
+To run your checkout as the installed tool and daemon, from the repo root:
+
+```bash
+uv tool install --editable .
+backseat-harness daemon install
+```
+
+`daemon install` writes the interpreter that ran it (`sys.executable`) into the service definition, so the service runs whichever install last ran `daemon install`. Source edits reach the running daemon only after `backseat-harness daemon restart`. The `PATH` caveat under [CLI](#cli) applies here too.
 
 ## License
 
