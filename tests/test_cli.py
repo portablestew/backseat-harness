@@ -3062,3 +3062,37 @@ def test_status_on_a_lane_that_has_planned_but_not_started_a_turn(tmp_path, caps
     assert main(["-C", str(tmp_path), "status", "a", "--json"]) == 0
     [task] = json.loads(capsys.readouterr().out)["tasks"]
     assert task == {"slug": "a", "state": "continue", "iteration": 3, "running": False}
+
+
+# --- run-job: the foreground half of a job's fire --------------------------
+
+
+def test_run_job_needs_no_config_registry_or_lane_claim(tmp_path, monkeypatch, capsys):
+    """A job is not a task lane: nothing a lane run needs is touched."""
+    import backseat_harness.cli as cli
+
+    def boom(*args, **kwargs):
+        raise AssertionError("run-job reached for something a job does not use")
+
+    for target in ("load_config", "run_task", "_claim_or_interrupt", "get_provider"):
+        monkeypatch.setattr(cli, target, boom)
+    monkeypatch.setattr(db, "open_db", boom)
+    job_dir = tmp_path / ".backseat" / "jobs" / "nightly"
+    job_dir.mkdir(parents=True)
+    (job_dir / "job.toml").write_text('schedule = "hourly"\n', encoding="utf-8")
+    (job_dir / "goal.md").write_text("Review.\n", encoding="utf-8")
+
+    rc = main(["-C", str(tmp_path), "run-job", "nightly"])
+
+    out, err = capsys.readouterr()
+    assert rc == 0 and out == ""
+    (lane,) = (tmp_path / ".backseat" / "tasks").glob("job-nightly-*")
+    assert err.strip() == f"ok: nightly (lane {lane.name})"
+
+
+def test_run_job_takes_exactly_one_slug(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["-C", str(tmp_path), "run-job"])
+
+    assert exc.value.code == 2
+    assert "slug" in capsys.readouterr().err

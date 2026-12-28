@@ -6,6 +6,7 @@ import pytest
 from conftest import FakeProvider
 
 from backseat_harness import checklist as checklist_mod
+from backseat_harness import jobs as jobs_mod
 from backseat_harness import logs as logs_mod
 from backseat_harness import marker as marker_mod
 from backseat_harness import spawn, storage
@@ -3399,3 +3400,233 @@ def test_the_session_recorder_is_cleared_when_the_invoker_raises(config, task):
         run_task(slug, config, FakeProvider(), _managed_runner_ok, invoke, first_prompt="go")
 
     assert spawn._session_recorder.get() is None
+
+
+# --- the job block in a job lane's first managed prompt ------------------------
+
+JOB_LANE = "job-nightly-20260101-060000"
+JOB_NOTE = (
+    'This session was triggered by an automated job ("nightly"), '
+    "not by a person typing a request now."
+)
+JOB_SCRIPT_STATE = "Job script state:\n---\n"
+
+
+def _job_lane(config, name: str = JOB_LANE, *, stdout: bytes | None = None):
+    """A lane named like a fired one, with ``job-script-stdout.txt`` when given."""
+    paths = config.task_paths(name)
+    paths.root.mkdir(parents=True, exist_ok=True)
+    paths.goal.write_text("Build a thing.\n", encoding="utf-8")
+    paths.checklist.write_text(json.dumps({"steps": {}, "remarks": []}), encoding="utf-8")
+    if stdout is not None:
+        (paths.root / jobs_mod.JOB_STDOUT_NAME).write_bytes(stdout)
+    return name, paths
+
+
+def _job_runs(config, slug, verdicts, *, first_prompt="step 1", runner=None):
+    """Run the lane against a recording managed runner; returns the spawn specs."""
+    specs: list[SpawnSpec] = []
+
+    def record(provider, spec):
+        specs.append(spec)
+        return (runner or _managed_runner_ok)(provider, spec)
+
+    replies = iter(verdicts)
+    run_task(
+        slug, config, FakeProvider(), record, lambda prompt: next(replies),
+        first_prompt=first_prompt,
+    )
+    return specs
+
+
+def _root_uuid(paths, cwd="."):
+    return storage.load_binding(paths).sessions[cwd].root_uuid
+
+
+def _embedded(prompt: str) -> str:
+    """The script output between the rules, exactly as the prompt carries it."""
+    _, found, rest = prompt.partition(JOB_SCRIPT_STATE)
+    assert found, "no 'Job script state:' section"
+    assert rest.endswith("\n---")
+    return rest[: -len("\n---")]
+
+
+_CONTINUE = json.dumps({"verdict": "continue", "next": {"prompt": "step 2"}})
+_DONE = json.dumps({"verdict": "done"})
+
+
+def test_a_job_lane_with_script_output_gets_the_block_once(config):
+    slug, paths = _job_lane(config, stdout=b"3 files changed\nall green\n")
+
+    specs = _job_runs(config, slug, [_CONTINUE, _DONE])
+
+    assert len(specs) == 2
+    expected = (
+        f"step 1\n\n{JOB_NOTE}\n\nJob script state:\n---\n3 files changed\nall green\n\n---"
+    )
+    assert specs[0].prompt == marker_mod.prepend_marker(_root_uuid(paths), 1, expected)
+    # The resumed turn is the operator's text alone: no marker, no block.
+    assert specs[1].prompt == "step 2"
+
+
+def test_a_job_lane_without_a_script_gets_the_note_alone(config):
+    slug, paths = _job_lane(config)
+
+    specs = _job_runs(config, slug, [_DONE])
+
+    assert specs[0].prompt == marker_mod.prepend_marker(
+        _root_uuid(paths), 1, f"step 1\n\n{JOB_NOTE}"
+    )
+    assert "Job script state:" not in specs[0].prompt
+
+
+def test_a_script_that_printed_nothing_says_so(config):
+    slug, _ = _job_lane(config, stdout=b"")
+
+    specs = _job_runs(config, slug, [_DONE])
+
+    assert _embedded(specs[0].prompt) == "(the script printed nothing)"
+
+
+def test_an_ordinary_lanes_first_prompt_is_the_marker_and_the_operators_text(config, task):
+    slug, paths = task
+
+    specs = _job_runs(config, slug, [_DONE])
+
+    assert specs[0].prompt == marker_mod.prepend_marker(_root_uuid(paths), 1, "step 1")
+
+
+def test_a_crashed_first_turn_still_gets_the_block_on_the_retry(config):
+    slug, paths = _job_lane(config, stdout=b"state\n")
+    seen: list[SpawnSpec] = []
+
+    def crash(provider, spec):
+        seen.append(spec)
+        raise RuntimeError("the run died mid-turn")
+
+    with pytest.raises(RuntimeError):
+        _job_runs(config, slug, [_DONE], runner=crash)
+    # The first turn never wrote a generation: the binding names a session with none.
+    assert not any(s.generations for s in storage.load_binding(paths).sessions.values())
+
+    retried = _job_runs(config, slug, [_DONE], first_prompt="again")
+
+    for spec in (seen[0], retried[0]):
+        assert JOB_NOTE in spec.prompt
+        assert _embedded(spec.prompt) == "state\n"
+
+
+def _fail_first_turn(session_id):
+    """A managed runner whose first turn exits 1 (with ``session_id``, or none)."""
+    calls = []
+
+    def runner(provider, spec):
+        calls.append(spec)
+        if len(calls) == 1:
+            return TurnResult(
+                exit_code=1, timed_out=False, duration_s=0.1,
+                native_session_id=session_id, stdout="", stderr="boom",
+            )
+        return _managed_runner_ok(provider, spec)
+
+    return runner
+
+
+def test_a_failed_first_turn_that_made_no_chat_gets_the_block_on_the_retry(config):
+    slug, _ = _job_lane(config, stdout=b"state\n")
+
+    specs = _job_runs(
+        config, slug, [_CONTINUE, _CONTINUE, _DONE], runner=_fail_first_turn(None)
+    )
+
+    assert len(specs) == 3
+    # Nothing was created to resume, so turn 2 is the agent's first prompt.
+    assert specs[1].resume_native_id is None
+    assert specs[1].prompt.startswith("step 2")
+    assert JOB_NOTE in specs[1].prompt
+    assert _embedded(specs[1].prompt) == "state\n"
+    # Turn 2 made a chat, so turn 3 resumes it and does not repeat the block.
+    assert specs[2].resume_native_id == "sess-1"
+    assert JOB_NOTE not in specs[2].prompt
+    assert "Job script state:" not in specs[2].prompt
+
+
+def test_a_failed_first_turn_that_made_a_chat_resumes_it_without_repeating_the_block(config):
+    slug, _ = _job_lane(config, stdout=b"state\n")
+
+    specs = _job_runs(config, slug, [_CONTINUE, _DONE], runner=_fail_first_turn("sess-1"))
+
+    assert len(specs) == 2
+    assert JOB_NOTE in specs[0].prompt
+    assert specs[1].resume_native_id == "sess-1"
+    assert specs[1].prompt == "step 2"
+    assert JOB_NOTE not in specs[1].prompt
+    assert "Job script state:" not in specs[1].prompt
+
+
+def test_a_second_cwds_first_prompt_gets_no_block(config):
+    slug, paths = _job_lane(config, stdout=b"state\n")
+    (config.workspace_root / "pkg").mkdir()
+    to_pkg = json.dumps({"verdict": "continue", "next": {"prompt": "in pkg", "cwd": "pkg"}})
+
+    specs = _job_runs(config, slug, [to_pkg, _DONE])
+
+    assert len(specs) == 2
+    assert JOB_NOTE in specs[0].prompt
+    pkg_uuid = _root_uuid(paths, "pkg")
+    assert pkg_uuid != _root_uuid(paths)
+    # A new session, so its first turn is marked, but the lane's first turn is past.
+    assert specs[1].prompt == marker_mod.prepend_marker(pkg_uuid, 1, "in pkg")
+
+
+def test_a_later_reset_gets_no_block(config):
+    slug, paths = _job_lane(config, stdout=b"state\n")
+    reset = json.dumps(
+        {"verdict": "continue", "next": {"prompt": "step 2", "reset_context": True}}
+    )
+
+    specs = _job_runs(config, slug, [reset, _DONE])
+
+    assert JOB_NOTE in specs[0].prompt
+    # Generation 2 is marked and fresh, but it is not the lane's first turn.
+    assert specs[1].prompt == marker_mod.prepend_marker(_root_uuid(paths), 2, "step 2")
+
+
+def test_a_queued_reset_on_the_first_turn_still_gets_the_block(config):
+    """The plan verdict queues reset_context: the first turn takes the reset branch."""
+    slug, paths = _job_lane(config, stdout=b"state\n")
+    plan = json.dumps({"verdict": "continue", "next": {"prompt": "go", "reset_context": True}})
+
+    specs = _job_runs(config, slug, [plan, _DONE], first_prompt=None)
+
+    assert specs[0].prompt == marker_mod.prepend_marker(
+        _root_uuid(paths), 1, f"go\n\n{JOB_NOTE}\n\nJob script state:\n---\nstate\n\n---"
+    )
+
+
+def test_a_70000_byte_file_embeds_only_its_last_65536_bytes(config):
+    # Offsets 5, 7, ... start each two-byte character, so the cut at byte 4464
+    # lands inside one.
+    content = b"HEAD" + b"x" + "\u00e9".encode() * 34995 + b"xTAIL"
+    assert len(content) == 70000
+    slug, _ = _job_lane(config, stdout=content)
+
+    specs = _job_runs(config, slug, [_DONE])
+
+    embedded = _embedded(specs[0].prompt)
+    assert 60000 < len(embedded.encode("utf-8")) <= 65536
+    assert embedded.endswith("TAIL")
+    assert "HEAD" not in specs[0].prompt
+    assert "\ufffd" not in embedded
+
+
+def test_invalid_utf8_is_dropped_not_replaced(config):
+    content = (b"ok\xff\xfe\n" * 13108)[:65536]
+    slug, _ = _job_lane(config, stdout=content)
+
+    specs = _job_runs(config, slug, [_DONE])
+
+    embedded = _embedded(specs[0].prompt)
+    assert "\ufffd" not in embedded
+    assert "ok" in embedded
+    assert len(embedded.encode("utf-8")) <= len(content)

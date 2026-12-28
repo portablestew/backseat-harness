@@ -2,7 +2,7 @@
 
 Subcommands: init (scaffold a task lane), run (drive a task), takeover, status,
 list, register-workspace, daemon, setup-caddy (write ~/.backseat/caddyfile).
-Every command supports ``--format json`` so a
+Most commands support ``--format json`` (``run-job`` does not) so a
 parent workflow can wait on the process and parse machine-readable output. The
 CLI wires real subprocess runners for the managed and operator agents; the loop
 itself stays injectable.
@@ -35,7 +35,17 @@ from typing import NamedTuple
 
 import psutil
 
-from backseat_harness import __version__, db, exitwatch, logs, manager, progress, spawn, storage
+from backseat_harness import (
+    __version__,
+    db,
+    exitwatch,
+    jobrun,
+    logs,
+    manager,
+    progress,
+    spawn,
+    storage,
+)
 from backseat_harness import cwd as cwd_mod
 from backseat_harness import platform as platform_mod
 from backseat_harness.config import Config, OperatorConfig, TaskPaths, is_task_lane, load_config
@@ -158,6 +168,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     ls = sub.add_parser("list", help="list task lanes")
     ls.set_defaults(func=_cmd_list)
+
+    run_job = sub.add_parser(
+        "run-job",
+        help="run a job's fire now: its script, then its agent goal (what the daemon "
+        "runs for a scheduled fire); the script's output is echoed as it appears",
+    )
+    run_job.add_argument("slug", help="the job's directory under .backseat/jobs/")
+    run_job.set_defaults(func=_cmd_run_job)
 
     register = sub.add_parser(
         "register-workspace",
@@ -1113,6 +1131,63 @@ def _cmd_list(args) -> int:
     )
     _emit(args, {"tasks": slugs}, "\n".join(slugs) if slugs else "(no tasks)")
     return 0
+
+
+def _echo_job_output(stream: str, data: bytes) -> None:
+    """Write a script's new output to this process's stdout or stderr, now.
+
+    Raw bytes, so a chunk that ends inside a multibyte character reaches the
+    terminal intact and is decoded there. The flush after each chunk is what makes
+    the echo live: a pipe (the daemon's log, a CI capture) is block-buffered, and
+    without it a line would arrive only when the run is over.
+    """
+    out = sys.stdout if stream == "stdout" else sys.stderr
+    raw = getattr(out, "buffer", None)
+    if raw is None:  # a text-only stand-in for the stream
+        out.write(data.decode("utf-8", errors="replace"))
+        out.flush()
+        return
+    out.flush()  # anything already written through the text layer goes first
+    raw.write(data)
+    raw.flush()
+
+
+def _job_summary(slug: str, result: jobrun.JobRunResult) -> str:
+    """The one line a run ends with. A skip reads ``skipped: <reason>``."""
+    if result.outcome == "skipped":
+        return f"skipped: {result.detail}"
+    facts = []
+    if result.exit_code is not None:
+        facts.append(f"exit {result.exit_code}")
+    if result.detail:
+        facts.append(result.detail)
+    if result.lane is not None:
+        facts.append(f"lane {result.lane.name}")
+    return f"{result.outcome}: {slug}" + (f" ({', '.join(facts)})" if facts else "")
+
+
+def _cmd_run_job(args) -> int:
+    """``run-job <slug>``: one fire of a job, in the foreground.
+
+    The daemon spawns this same command for a scheduled script fire, so there is
+    no second code path: everything is :func:`jobrun.run_job`. Stdout carries
+    only the script's own stdout, as it appears; the script's stderr and the
+    summary line go to stderr (``--format json`` is not honoured: an object mixed
+    into an echoed stream would corrupt both). It needs no config, registry or
+    lane claim, since a job is not a task lane. Exit codes: 0 ran ok, created its
+    lane, or a guard skipped the fire; 1 the script failed, timed out or did not
+    start; 2 unknown or invalid job; 130 Ctrl-C.
+    """
+    try:
+        result = jobrun.run_job(args.workspace, args.slug, echo=_echo_job_output)
+    except jobrun.JobNotRunnable as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print(f"interrupted: {args.slug} (recorded as failed)", file=sys.stderr)
+        return 130
+    print(_job_summary(args.slug, result), file=sys.stderr)
+    return 1 if result.outcome in ("failed", "timeout") else 0
 
 
 def _cmd_daemon(args) -> int:

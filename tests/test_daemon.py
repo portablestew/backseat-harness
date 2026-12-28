@@ -1396,3 +1396,224 @@ def test_a_takeover_holds_the_lane_so_no_respawn_and_no_second_run(
     # (c) a bare run of the same lane is refused as already running.
     assert seen["run_rc"] == 2
     assert "already running" in capsys.readouterr().out
+
+
+# --- script-job fires ---------------------------------------------------------
+#
+# A script job's fire hands the work to a detached ``run-job`` runner instead of
+# running anything in the pump. Nothing here launches a process: Popen is a spy,
+# so what is asserted is the recorded argv.
+
+_HOURLY = 'schedule = "interval"\ninterval = "1h"\n'
+
+
+@pytest.fixture
+def job_daemon(clock: FakeClock) -> Daemon:
+    """A daemon whose wall seam shares the scheduler's fake clock, as job fires need."""
+    instance = Daemon(
+        sched=Scheduler(clock=clock),
+        pid=777,
+        start=5000.0,
+        file_interval=0.01,
+        wall=clock,
+    )
+    yield instance
+    instance.stop()
+    assert not any(t.is_alive() for t in instance._sched._watchers), "watcher leaked"
+
+
+def _arm_job(workspace: Path, daemon: Daemon, slug: str, *, script: bool) -> tuple[str, str]:
+    """Write an hourly job (a script job or a goal-only one), adopt it; (ws, job id)."""
+    job_dir = workspace / ".backseat" / "jobs" / slug
+    job_dir.mkdir(parents=True)
+    if script:
+        (job_dir / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+        spec = _HOURLY + 'script = "run.sh"\n'
+    else:
+        (job_dir / "goal.md").write_text("Do the thing.\n", encoding="utf-8")
+        spec = _HOURLY
+    (job_dir / "job.toml").write_text(spec, encoding="utf-8")
+    ws = _register(workspace)
+    daemon.discover()
+    daemon.check_in(ws)
+    job_id = daemon_mod.trigger_job(ws, slug)
+    assert daemon._sched._jobs[job_id].deadline == 3600.0  # wall 1000 sits in 0..3600
+    return ws, job_id
+
+
+def _pump_until(daemon: Daemon, clock: FakeClock, done) -> None:
+    """Run the real pump on the fake clock; stop once ``done()`` after a sleep.
+
+    The pump re-arms a fired job before it next sleeps, so ``done`` seeing the
+    fire means the re-arm has already happened.
+    """
+
+    waits = 0
+
+    def advancing_wait(timeout: float | None) -> bool:
+        nonlocal waits
+        if done():
+            daemon.stop()
+            return True
+        waits += 1
+        if waits > 100:  # a regression must fail, not spin the fake clock forever
+            daemon.stop()
+            pytest.fail("the expected fire never happened")
+        assert timeout is not None, "pump idled with deadlines pending"
+        clock.advance(timeout)
+        return False
+
+    daemon._sched._wait = advancing_wait
+    daemon._sched.run()
+
+
+def test_a_script_job_fire_spawns_a_detached_runner_and_rearms(
+    workspace: Path, job_daemon: Daemon, clock: FakeClock, spawns, monkeypatch, caplog
+):
+    ws, job_id = _arm_job(workspace, job_daemon, "report", script=True)
+    monkeypatch.setattr(
+        daemon_mod.jobs, "fire", lambda *a, **k: pytest.fail("a script job fired inline")
+    )
+
+    with caplog.at_level(logging.INFO, logger="daemon"):
+        _pump_until(job_daemon, clock, lambda: bool(spawns))
+
+    assert len(spawns) == 1
+    argv, kwargs = spawns[0]
+    assert argv == daemon_mod.cli_argv("-C", ws, "run-job", "report")
+    log_path = workspace / ".backseat" / "job-runs" / "report" / "runner.log"
+    assert kwargs["cwd"] == ws
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["stdout"] == subprocess.DEVNULL
+    assert kwargs["stderr"].name == str(log_path) and log_path.is_file()
+    assert kwargs["start_new_session"] is True  # its own session, like a lane's run
+    assert any(
+        "spawned job runner" in r.getMessage()
+        and "slug=report" in r.getMessage()
+        and "child_pid=4242" in r.getMessage()
+        for r in caplog.records
+    )
+    # No lane: the runner makes it, and the pump never waited for anything.
+    assert list((workspace / ".backseat" / "tasks").iterdir()) == []
+    # Re-armed for the NEXT boundary, not the one it just fired.
+    assert job_daemon._sched._jobs[job_id].deadline == 7200.0
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_the_runner_argv_forwards_debug_before_the_subcommand(debug: bool):
+    argv = daemon_mod._job_runner_argv("/ws", "report", debug=debug)
+
+    flags = ["--debug"] if debug else []
+    assert argv == daemon_mod.cli_argv("-C", "/ws", *flags, "run-job", "report")
+    assert argv[-2:] == ["run-job", "report"]
+    assert ("--debug" in argv) is debug
+
+
+def test_a_goal_only_fire_still_runs_inline_and_spawns_nothing(
+    workspace: Path, job_daemon: Daemon, clock: FakeClock, spawns, monkeypatch, caplog
+):
+    ws, job_id = _arm_job(workspace, job_daemon, "nightly", script=False)
+    real_fire = daemon_mod.jobs.fire
+    fired: list = []
+
+    def spy(workspace_arg, slug, **kwargs):
+        lane = real_fire(workspace_arg, slug, **kwargs)
+        fired.append((workspace_arg, slug, lane))
+        return lane
+
+    monkeypatch.setattr(daemon_mod.jobs, "fire", spy)
+
+    with caplog.at_level(logging.INFO, logger="daemon"):
+        _pump_until(job_daemon, clock, lambda: bool(fired))
+
+    assert [(w, s) for w, s, _ in fired] == [(ws, "nightly")]
+    lane = fired[0][2]
+    assert lane is not None and lane.parent == workspace / ".backseat" / "tasks"
+    assert spawns == []
+    assert any(
+        r.getMessage() == f"fire workspace={ws} slug=nightly result={lane}" for r in caplog.records
+    )
+    assert job_daemon._sched._jobs[job_id].deadline == 7200.0
+
+
+def _make_job_runner_fail(workspace: Path, monkeypatch, how: str) -> list:
+    """Make a runner spawn raise ``OSError`` at Popen or before it; returns Popen attempts."""
+    attempts: list = []
+
+    def boom(argv, **kwargs):
+        attempts.append(argv)
+        raise OSError("exec format error")
+
+    monkeypatch.setattr("backseat_harness.daemon.subprocess.Popen", boom)
+    if how == "log-dir":
+        # job-runs/<slug> is a file, so the log's directory cannot be made.
+        runs = workspace / ".backseat" / "job-runs"
+        runs.mkdir(parents=True)
+        (runs / "report").write_text("in the way", encoding="utf-8")
+    return attempts
+
+
+@pytest.mark.parametrize("how", ["popen", "log-dir"])
+def test_a_failed_runner_spawn_is_logged_and_the_job_still_rearms(
+    workspace: Path, job_daemon: Daemon, clock: FakeClock, monkeypatch, caplog, how: str
+):
+    """An OSError reaching the pump's callback would cost the re-arm until the
+    next check-in, so it is swallowed after one error line naming the job."""
+    ws, job_id = _arm_job(workspace, job_daemon, "report", script=True)
+    attempts = _make_job_runner_fail(workspace, monkeypatch, how)
+
+    def failed() -> bool:
+        return any(r.levelno == logging.ERROR for r in caplog.records)
+
+    with caplog.at_level(logging.INFO, logger="daemon"):
+        _pump_until(job_daemon, clock, failed)
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR and r.name == "daemon"]
+    assert len(errors) == 1
+    assert "slug=report" in errors[0].getMessage() and ws in errors[0].getMessage()
+    # The pump's own catch-all (a warning) never fired: the callback did not raise.
+    assert not [r for r in caplog.records if "scheduler: job" in r.getMessage()]
+    assert not any("spawned job runner" in r.getMessage() for r in caplog.records)
+    assert len(attempts) == (1 if how == "popen" else 0)
+    # Re-armed for the next boundary: the fire at 3600 did not cost the job its place.
+    assert job_daemon._sched._jobs[job_id].deadline == 7200.0
+
+
+@pytest.mark.parametrize(
+    ("size", "truncated"),
+    [
+        (None, False),  # no file yet: created
+        (10, False),
+        (daemon_mod.RUNNER_LOG_CAP, False),  # at the cap exactly: still appended to
+        (daemon_mod.RUNNER_LOG_CAP + 1, True),
+    ],
+)
+def test_runner_log_is_truncated_only_when_over_64_kib(
+    workspace: Path, job_daemon: Daemon, spawns, size: int | None, truncated: bool
+):
+    log_path = workspace / ".backseat" / "job-runs" / "report" / "runner.log"
+    log_path.parent.mkdir(parents=True)
+    if size is not None:
+        log_path.write_bytes(b"x" * size)
+
+    job_daemon._spawn_job_runner(str(workspace), "report")
+    job_daemon._spawn_job_runner(str(workspace), "report")
+
+    assert daemon_mod.RUNNER_LOG_CAP == 64 * 1024
+    assert len(spawns) == 2
+    # Both spawns hand the child the same file; the fake never writes, so what is
+    # left on disk shows only how the first open treated the old bytes.
+    assert log_path.stat().st_size == (0 if truncated else size or 0)
+    assert spawns[0][1]["stderr"].name == str(log_path)
+
+
+def test_a_debug_daemon_spawns_its_runner_with_debug(
+    workspace: Path, clock: FakeClock, spawns
+):
+    daemon = Daemon(sched=Scheduler(clock=clock), pid=777, start=5000.0, debug=True)
+    try:
+        daemon._spawn_job_runner(str(workspace), "report")
+    finally:
+        daemon.stop()
+
+    assert spawns[0][0] == daemon_mod.cli_argv("-C", str(workspace), "--debug", "run-job", "report")

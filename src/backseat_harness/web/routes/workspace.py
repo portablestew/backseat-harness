@@ -25,6 +25,7 @@ from backseat_harness.providers import (
 from backseat_harness.spawn import resolve_argv
 from backseat_harness.web.routes.shell import get_manager
 from backseat_harness.web.services import chat_search as chat_search_service
+from backseat_harness.web.services import job as job_service
 from backseat_harness.web.services import task as task_service
 from backseat_harness.web.shell.detect import default_shell
 
@@ -64,6 +65,7 @@ def workspace_page(request: Request, ws_id: int):
     generating = task_service.list_generating(ws_path)
     incomplete = task_service.list_incomplete(ws_path)
     complete = task_service.list_complete(ws_path, limit=10)
+    job_rows = job_service.list_jobs(ws_path)
     chats = chat_search_service.list_recent_chats(ws_path, limit=10)
     new_chat_providers = [
         {"name": p, "label": binary_for(p)} for p in on_path_providers()
@@ -80,6 +82,7 @@ def workspace_page(request: Request, ws_id: int):
             "generating": generating,
             "incomplete": incomplete,
             "complete": complete,
+            "job_rows": job_rows,
             "chats": chats,
             "new_chat_providers": new_chat_providers,
             "shell_label": shell[0] if shell else None,

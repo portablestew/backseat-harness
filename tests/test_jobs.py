@@ -11,6 +11,7 @@ the clock, pump helpers, and registry helper are restated here.
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from datetime import datetime, timezone
@@ -327,3 +328,392 @@ def test_a_timestamp_collision_gets_a_counter_suffix_instead_of_overwriting(
     third = jobs.fire(workspace, "nightly", now=now)
     assert third is not None and third.name == f"{first.name}-3"
     assert len(list(tasks.glob("job-nightly-*"))) == 3
+
+
+# --- script jobs: validity and parsing ----------------------------------------
+
+
+def _write_spec_job(
+    workspace: Path,
+    slug: str,
+    spec: str,
+    *,
+    goal: str | None = None,
+    files: dict[str, str] | None = None,
+) -> Path:
+    """A job directory with exactly the files named: no implicit goal.md."""
+    job_dir = workspace / ".backseat" / "jobs" / slug
+    job_dir.mkdir(parents=True)
+    (job_dir / "job.toml").write_text(spec, encoding="utf-8")
+    if goal is not None:
+        (job_dir / "goal.md").write_text(goal, encoding="utf-8")
+    for name, body in (files or {}).items():
+        target = job_dir / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+    return job_dir
+
+
+HOURLY = 'schedule = "hourly"\n'
+BAD_TIMEOUT = HOURLY + 'script = "a.sh"\ntimeout = "abc"\n'
+ZERO_TIMEOUT = HOURLY + 'script = "a.sh"\ntimeout = "0m"\n'
+
+
+def test_a_job_may_have_a_script_a_goal_or_both(workspace: Path):
+    _write_spec_job(workspace, "goal-only", HOURLY, goal=GOAL_TEXT)
+    _write_spec_job(
+        workspace,
+        "script-only",
+        HOURLY + 'script = "check.sh"\n',
+        files={"check.sh": "#!/bin/sh\n"},
+    )
+    _write_spec_job(
+        workspace,
+        "both",
+        HOURLY + 'script = "bin/check.sh"\ntimeout = "45m"\n',
+        goal=GOAL_TEXT,
+        files={"bin/check.sh": "#!/bin/sh\n"},
+    )
+
+    found = jobs.load_jobs(workspace)
+
+    assert sorted(found) == ["both", "goal-only", "script-only"]
+    # Goal-only is the job it always was: no script, the default timeout.
+    assert found["goal-only"].script is None
+    assert found["goal-only"].timeout_s == jobs.DEFAULT_TIMEOUT_S == 1800.0
+    assert found["script-only"].script == "check.sh"
+    assert found["script-only"].timeout_s == 1800.0
+    # The timeout takes the interval vocabulary: "45m" is 2700 seconds.
+    assert (found["both"].script, found["both"].timeout_s) == ("bin/check.sh", 2700.0)
+
+
+@pytest.mark.parametrize(
+    ("variant", "spec", "goal", "files", "reason"),
+    [
+        ("nothing", HOURLY, None, None, "script or a non-empty goal.md"),
+        ("blank-goal", HOURLY, " \n\t\n", None, "script or a non-empty goal.md"),
+        ("traversal", HOURLY + 'script = "../x.sh"\n', None, None, "outside the job directory"),
+        ("missing", HOURLY + 'script = "nope.sh"\n', GOAL_TEXT, None, "not a file"),
+        ("a-directory", HOURLY + 'script = "bin"\n', None, {"bin/x": ""}, "not a file"),
+        ("empty-script", HOURLY + 'script = ""\n', GOAL_TEXT, None, "non-empty string"),
+        ("script-not-a-string", HOURLY + "script = 5\n", GOAL_TEXT, None, "non-empty string"),
+        ("bad-timeout", BAD_TIMEOUT, None, {"a.sh": ""}, "timeout must look like"),
+        ("zero-timeout", ZERO_TIMEOUT, None, {"a.sh": ""}, "timeout must be positive"),
+    ],
+)
+def test_an_invalid_job_is_warned_about_and_skipped(
+    workspace: Path, caplog, variant, spec, goal, files, reason
+):
+    job_dir = _write_spec_job(workspace, variant, spec, goal=goal, files=files)
+    # A real file just outside the job directory, so "traversal" fails on the
+    # path rule and not on the file being missing.
+    (job_dir.parent / "x.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="daemon"):
+        found = jobs.load_jobs(workspace)
+        single = jobs.load_job(workspace, variant)
+
+    assert variant not in found and single is None
+    # The warning repeats on every load, so assert presence, not a count.
+    assert any(
+        record.name == "daemon"
+        and "jobs: cannot load" in record.getMessage()
+        and reason in record.getMessage()
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def test_an_absolute_script_outside_the_job_directory_is_refused(workspace: Path, tmp_path: Path):
+    outside = tmp_path / "elsewhere.sh"
+    outside.write_text("#!/bin/sh\n", encoding="utf-8")
+    _write_spec_job(workspace, "abs", HOURLY + f'script = "{outside.as_posix()}"\n')
+
+    assert jobs.load_job(workspace, "abs") is None
+
+
+def test_has_goal_matches_the_pickers_non_empty_test(tmp_path: Path):
+    assert not jobs.has_goal(tmp_path)  # no goal.md at all
+    (tmp_path / "goal.md").write_text("  \n", encoding="utf-8")
+    assert not jobs.has_goal(tmp_path)  # whitespace only is not a goal
+    (tmp_path / "goal.md").write_text(GOAL_TEXT, encoding="utf-8")
+    assert jobs.has_goal(tmp_path)
+
+
+def test_an_invalid_job_is_never_armed_by_the_daemon(
+    workspace: Path, daemon: Daemon, caplog
+):
+    _write_spec_job(workspace, "empty", 'schedule = "interval"\ninterval = "1h"\n')
+    _write_job(workspace, "fine", spec='schedule = "interval"\ninterval = "1h"\n')
+    ws = _register(workspace)
+
+    with caplog.at_level(logging.WARNING, logger="daemon"):
+        daemon.discover()
+        daemon.check_in(ws)
+
+    assert trigger_job(ws, "fine") in daemon._sched._jobs
+    assert trigger_job(ws, "empty") not in daemon._sched._jobs
+    assert not list((workspace / ".backseat" / "tasks").glob("job-*"))
+    assert any("jobs: cannot load" in r.getMessage() for r in caplog.records)
+
+
+# --- script jobs: the guard, the stdout tail, the lane file set ---------------
+
+
+def test_unfinished_lane_names_the_lane_that_holds_the_fire_off(workspace: Path):
+    _write_job(workspace, "report")
+    tasks = workspace / ".backseat" / "tasks"
+    assert jobs.unfinished_lane(workspace, "report") is None  # no lanes at all
+
+    done = _lane(tasks, "job-report-20260101-060000", status=TaskStatus.COMPLETE)
+    assert jobs.unfinished_lane(workspace, "report") is None  # complete holds nothing
+
+    # Interrupted debris (no goal.md) never holds the guard.
+    (tasks / "job-report-20260102-060000-debris").mkdir()
+    assert jobs.unfinished_lane(workspace, "report") is None
+
+    fresh = _lane(tasks, "job-report-20260103-060000")  # goal.md, no state.json yet
+    assert jobs.unfinished_lane(workspace, "report") == fresh
+    # The prefix rule of destinations(): another job's lane is not this job's.
+    other = _lane(tasks, "job-report-tickets-20260104-060000")
+    _complete(fresh)
+    assert jobs.unfinished_lane(workspace, "report") is None
+    assert jobs.unfinished_lane(workspace, "report-tickets") == other
+    assert done.exists()
+
+
+def test_read_tail_returns_the_last_bytes_or_the_whole_file(tmp_path: Path):
+    path = tmp_path / "out.log"
+    path.write_bytes(b"0123456789")
+    assert jobs.read_tail(path, 4) == b"6789"
+    assert jobs.read_tail(path, 10) == b"0123456789"
+    assert jobs.read_tail(path, 99) == b"0123456789"
+    path.write_bytes(b"")
+    assert jobs.read_tail(path, 4) == b""
+    with pytest.raises(OSError):
+        jobs.read_tail(tmp_path / "missing.log", 4)
+
+
+def test_the_stdout_tail_lands_in_the_lane_capped_at_65536_bytes(workspace: Path):
+    _write_job(workspace, "checks")
+    out = b"HEAD\n" + b"filler 0123456789\n" * 4500 + b"TAIL\n"
+    assert len(out) > jobs.STDOUT_TAIL_BYTES == 65536
+    log = workspace / "stdout.log"
+    log.write_bytes(out)
+
+    lane = jobs.fire(
+        workspace,
+        "checks",
+        now=_utc(2026, 1, 6, 6),
+        script_stdout=jobs.read_tail(log, jobs.STDOUT_TAIL_BYTES),
+    )
+
+    assert lane is not None
+    body = (lane / jobs.JOB_STDOUT_NAME).read_bytes()
+    assert len(body) == 65536
+    assert body == out[-65536:]  # byte for byte the end of the log
+    assert body.endswith(b"TAIL\n") and b"HEAD" not in body
+    # fire caps on its own too, so an oversized argument cannot widen the file.
+    _complete(lane)
+    again = jobs.fire(workspace, "checks", now=_utc(2026, 1, 8, 6), script_stdout=out)
+    assert again is not None
+    assert (again / jobs.JOB_STDOUT_NAME).read_bytes() == out[-65536:]
+
+
+def test_a_tail_cut_inside_a_multibyte_character_is_written_as_cut(workspace: Path):
+    _write_job(workspace, "checks")
+    out = ("\u20ac" * 30000).encode("utf-8")  # three bytes each: 90000 bytes
+    tail = out[-jobs.STDOUT_TAIL_BYTES :]
+    assert 0x80 <= tail[0] < 0xC0  # starts on a continuation byte: cut mid-character
+
+    lane = jobs.fire(workspace, "checks", now=_utc(2026, 1, 6, 6), script_stdout=tail)
+
+    assert lane is not None
+    body = (lane / jobs.JOB_STDOUT_NAME).read_bytes()
+    assert body == tail
+    assert body.decode("utf-8", errors="ignore").strip("\u20ac") == ""  # nothing to choke on
+
+
+def test_the_stdout_file_is_written_before_goal_md_and_only_when_given(
+    workspace: Path, monkeypatch
+):
+    job_dir = _write_job(workspace, "checks")
+    (job_dir / "config.toml").write_text('[models]\nprimary = "opus"\n', encoding="utf-8")
+    (job_dir / "checklist.json").write_text('{"steps": {}, "remarks": []}', encoding="utf-8")
+    for entry in job_dir.iterdir():
+        os.utime(entry, (1000, 1000))
+    seen: list[bool] = []
+    real_copy = jobs.shutil.copy
+
+    def spy_copy(src, dst, **kwargs):
+        if Path(dst).name == "goal.md":  # the signal file: the stdout must already be there
+            seen.append((Path(dst).parent / jobs.JOB_STDOUT_NAME).exists())
+        return real_copy(src, dst, **kwargs)
+
+    monkeypatch.setattr(jobs.shutil, "copy", spy_copy)
+
+    with_stdout = jobs.fire(
+        workspace, "checks", now=_utc(2026, 1, 6, 6), script_stdout=b"hello\n"
+    )
+
+    assert seen == [True]
+    assert with_stdout is not None
+    mtimes = {path.name: path.stat().st_mtime for path in with_stdout.iterdir()}
+    assert set(mtimes) == {"goal.md", "config.toml", "checklist.json", jobs.JOB_STDOUT_NAME}
+    assert mtimes["goal.md"] == max(mtimes.values())  # goal.md still lands last
+    assert (with_stdout / jobs.JOB_STDOUT_NAME).read_bytes() == b"hello\n"
+
+    # No stdout argument, no file: a goal-only lane is exactly the template, and
+    # an empty stdout still says "a script ran" with an empty file.
+    _complete(with_stdout)
+    plain = jobs.fire(workspace, "checks", now=_utc(2026, 1, 7, 6))
+    assert plain is not None
+    assert {path.name for path in plain.iterdir()} == {"goal.md", "config.toml", "checklist.json"}
+    _complete(plain)
+    empty = jobs.fire(workspace, "checks", now=_utc(2026, 1, 8, 6), script_stdout=b"")
+    assert empty is not None and (empty / jobs.JOB_STDOUT_NAME).read_bytes() == b""
+    assert not (workspace / ".backseat" / "job-runs").exists()  # fire never makes run dirs
+
+
+def test_fire_leaves_the_template_directory_pristine(workspace: Path):
+    job_dir = _write_spec_job(
+        workspace,
+        "checks",
+        HOURLY + 'script = "check.sh"\n',
+        goal=GOAL_TEXT,
+        files={"check.sh": "#!/bin/sh\necho hi\n"},
+    )
+
+    def snapshot() -> dict[str, bytes]:
+        files = sorted(p for p in job_dir.rglob("*") if p.is_file())
+        return {str(p.relative_to(job_dir)): p.read_bytes() for p in files}
+
+    before = snapshot()
+    lane = jobs.fire(workspace, "checks", now=_utc(2026, 1, 6, 6), script_stdout=b"hi\n")
+
+    assert lane is not None
+    assert snapshot() == before  # nothing written into the template
+    assert sorted(p.name for p in job_dir.iterdir()) == ["check.sh", "goal.md", "job.toml"]
+    # The script and job.toml travel with the lane copy, plus the stdout file.
+    assert {p.name for p in lane.iterdir()} == {
+        "check.sh",
+        "goal.md",
+        "job.toml",
+        jobs.JOB_STDOUT_NAME,
+    }
+    assert not (workspace / ".backseat" / "job-runs").exists()
+
+
+# --- the job lane name and the first-prompt block -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "slug"),
+    [
+        ("job-nightly-20260101-060000", "nightly"),
+        ("job-nightly-20260101-060000-2", "nightly"),  # a same-second fire's suffix
+        ("job-a-b-20260101-060000", "a-b"),  # hyphens belong to the slug
+        ("job-nightly", None),
+        ("job--20260101-060000", None),  # no slug
+        ("nightly-20260101-060000", None),
+        ("xjob-nightly-20260101-060000", None),
+        ("job-nightly-20260101-060000.bak", None),
+        ("demo", None),
+    ],
+)
+def test_job_lane_slug_reads_the_name_a_fire_gives_its_lane(name: str, slug: str | None):
+    assert jobs.job_lane_slug(name) == slug
+
+
+def test_every_lane_fire_creates_is_a_job_lane(workspace: Path):
+    _write_job(workspace, "report")
+
+    first = jobs.fire(workspace, "report", now=_utc(2026, 1, 1, 6))
+    _complete(first)
+    second = jobs.fire(workspace, "report", now=_utc(2026, 1, 1, 6))  # the same second
+
+    assert first is not None and second is not None and first != second
+    assert [jobs.job_lane_slug(lane.name) for lane in (first, second)] == ["report", "report"]
+
+
+def test_prompt_block_is_empty_for_a_lane_that_is_not_a_job_lane(tmp_path: Path):
+    (tmp_path / jobs.JOB_STDOUT_NAME).write_bytes(b"output\n")
+
+    assert jobs.prompt_block("demo", tmp_path) == ""
+
+
+def test_prompt_block_reads_what_fire_wrote(workspace: Path):
+    _write_job(workspace, "report")
+    lane = jobs.fire(workspace, "report", now=_utc(2026, 1, 1, 6), script_stdout=b"row 1\nrow 2\n")
+    assert lane is not None
+
+    block = jobs.prompt_block(lane.name, lane)
+
+    assert block == (
+        'This session was triggered by an automated job ("report"), '
+        "not by a person typing a request now.\n\n"
+        "Job script state:\n---\nrow 1\nrow 2\n\n---"
+    )
+
+
+def test_prompt_block_leaves_the_note_alone_when_the_output_cannot_be_read(tmp_path: Path):
+    (tmp_path / jobs.JOB_STDOUT_NAME).mkdir()  # exists, but is not a file
+
+    block = jobs.prompt_block("job-report-20260101-060000", tmp_path)
+
+    assert block.startswith("This session was triggered by an automated job")
+    assert "Job script state:" not in block
+
+
+# --- an invalid job never reaches the pump ------------------------------------
+
+
+def test_the_pump_never_fires_an_invalid_job_past_its_would_be_time(
+    workspace: Path, daemon: Daemon, clock: FakeClock, monkeypatch
+):
+    """Every invalid variant stays unarmed, and nothing of it shows on disk."""
+    spec = 'schedule = "interval"\ninterval = "1h"\n'
+    (workspace / ".backseat" / "jobs").mkdir(parents=True)
+    (workspace / ".backseat" / "jobs" / "x.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    _write_spec_job(workspace, "no-script-no-goal", spec)
+    _write_spec_job(workspace, "blank-goal", spec, goal=" \n\t\n")
+    _write_spec_job(workspace, "traversal", spec + 'script = "../x.sh"\n', goal=GOAL_TEXT)
+    _write_spec_job(workspace, "missing-script", spec + 'script = "nope.sh"\n', goal=GOAL_TEXT)
+    _write_spec_job(
+        workspace, "bad-timeout", spec + 'script = "a.sh"\ntimeout = "abc"\n', files={"a.sh": ""}
+    )
+    _write_job(workspace, "fine", spec=spec)  # the control: its fire proves the pump got there
+    invalid = [
+        "no-script-no-goal", "blank-goal", "traversal", "missing-script", "bad-timeout",
+    ]
+    ws = _register(workspace)
+    daemon.discover()
+    daemon.check_in(ws)
+    assert trigger_job(ws, "fine") in daemon._sched._jobs
+    for slug in invalid:
+        assert trigger_job(ws, slug) not in daemon._sched._jobs, slug
+
+    fired: list[str] = []
+    real_fire = jobs.fire
+
+    def recording_fire(workspace_arg, slug, **kwargs):
+        fired.append(slug)
+        return real_fire(workspace_arg, slug, **kwargs)
+
+    monkeypatch.setattr(jobs, "fire", recording_fire)
+
+    def advancing_wait(timeout: float | None) -> bool:
+        if clock.now >= 3600.0:  # every fire due at the 3600 boundary has been served
+            daemon.stop()
+            return False
+        assert timeout is not None, "pump idled with deadlines pending"
+        clock.advance(timeout)
+        return False
+
+    daemon._sched._wait = advancing_wait
+    daemon._sched.run()
+
+    assert clock.now >= 3600.0 and fired == ["fine"]
+    tasks = workspace / ".backseat" / "tasks"
+    (lane,) = tasks.glob("job-*")  # one lane, and it is the control job's
+    assert lane.name.startswith("job-fine-")
+    assert not (workspace / ".backseat" / "job-runs").exists()

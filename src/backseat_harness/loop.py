@@ -31,7 +31,7 @@ from backseat_harness import capture as capture_mod
 from backseat_harness import checklist as checklist_mod
 from backseat_harness import compact as compact_mod
 from backseat_harness import cwd as cwd_mod
-from backseat_harness import history, logs, progress, spawn, storage
+from backseat_harness import history, jobs, logs, progress, spawn, storage
 from backseat_harness import marker as marker_mod
 from backseat_harness import operator as op
 from backseat_harness.config import Config, TaskPaths
@@ -654,6 +654,19 @@ def run_task(
         # flag is consumed below.
         turn_reset = pending_reset
         binding = _select_session(binding, pending_cwd, config.provider)
+        # Whether the agent holds no chat of this lane yet: no generation in any
+        # cwd has a native id. A job lane's prompt carries the job block until a
+        # chat exists, so a first turn that failed before the provider made a
+        # session is retried with the block. A later turn, a later generation and
+        # another cwd's first turn do not carry it.
+        lane_first_turn = not any(
+            g.native_id for s in binding.sessions.values() for g in s.generations
+        )
+        lane_prompt = pending_prompt
+        if lane_first_turn:
+            job_block = jobs.prompt_block(slug, paths.root)
+            if job_block:
+                lane_prompt = f"{pending_prompt}\n\n{job_block}"
         _save_selection(paths, binding)
 
         # --- Provider in force for this turn's chat (D1, D2). Any chat that starts
@@ -694,7 +707,7 @@ def run_task(
             # resume -- only the marker and the next prompt.
             new_n = (gen.n + 1) if gen else 1
             binding = _advance(binding, new_n, decision.effective)
-            prompt = marker_mod.prepend_marker(session.root_uuid, new_n, pending_prompt)
+            prompt = marker_mod.prepend_marker(session.root_uuid, new_n, lane_prompt)
             pending_reset = False
         elif gen and (decision.switching or compact_mod.should_compact(transcript_bytes, config)):
             # A provider switch is a second cause of the same boundary. The cap
@@ -752,7 +765,7 @@ def run_task(
         elif gen is None:
             # First ever turn: apply the marker to establish identity.
             binding = _advance(binding, 1, decision.effective)
-            prompt = marker_mod.prepend_marker(session.root_uuid, 1, pending_prompt)
+            prompt = marker_mod.prepend_marker(session.root_uuid, 1, lane_prompt)
 
         # The directory and the id to resume come from one helper, off the session
         # as the decision above left it, so no spawn pairs an id with a directory
@@ -764,6 +777,11 @@ def run_task(
                 paths, state, TaskStatus.BLOCKED, last_verdict,
                 _cwd_block_reason(_cur(binding).cwd, exc),
             )
+        # A job lane's retry of a first turn that made no chat: the generation
+        # exists but there is nothing to resume, so this is the agent's first
+        # prompt and it carries the job block.
+        if lane_first_turn and resume_id is None and prompt == pending_prompt:
+            prompt = lane_prompt
         # A provider that drops dead ids (see _record_native) can reach here with
         # no id to resume. Nothing above marked this prompt, so mark it now, or
         # the marker search can never bind the session the CLI starts.
@@ -771,9 +789,9 @@ def run_task(
             provider.drops_unpersisted_native_id
             and gen is not None
             and resume_id is None
-            and prompt == pending_prompt
+            and prompt == lane_prompt
         ):
-            prompt = marker_mod.prepend_marker(session.root_uuid, gen.n, pending_prompt)
+            prompt = marker_mod.prepend_marker(session.root_uuid, gen.n, lane_prompt)
 
         # --- Provider switch notice (D6): on any turn whose new chat runs under a
         # different CLI than its owner's. Logged now, merged into this turn's review.

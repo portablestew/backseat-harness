@@ -6422,3 +6422,270 @@ def test_transcripts_hidden_when_the_ledger_holds_no_readable_line(workspace: Pa
     _, html = _task_page(workspace)
 
     assert "<h4>Transcripts</h4>" not in html and "Transcripts" not in html
+
+
+# --- the Jobs table -----------------------------------------------------------------
+
+_posix_scripts = pytest.mark.skipif(os.name == "nt", reason="real #!/bin/sh scripts")
+
+
+def _script_job(ws: Path, slug: str, body: str = "exit 0\n") -> Path:
+    job_dir = ws / ".backseat" / "jobs" / slug
+    job_dir.mkdir(parents=True)
+    (job_dir / "job.toml").write_text('schedule = "hourly"\nscript = "run.sh"\n', encoding="utf-8")
+    script = job_dir / "run.sh"
+    script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    script.chmod(0o755)
+    return job_dir
+
+
+def _jobs_rows(html: str) -> dict[str, list[str]]:
+    """``{slug: [cell text, ...]}`` for the Jobs table, tags stripped."""
+    rows: dict[str, list[str]] = {}
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", _section(html, "<h4>Jobs</h4>"), re.S):
+        cells = [
+            unescape(re.sub(r"<[^>]+>", "", cell)).strip()
+            for cell in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)
+        ]
+        if cells:
+            rows[cells[0]] = cells
+    return rows
+
+
+def _snapshot(root: Path) -> dict[str, bytes | None]:
+    """Every path under ``root`` with its bytes (None for a directory) and mtime."""
+    found: dict[str, bytes | None] = {}
+    for path in sorted(root.rglob("*")):
+        key = f"{path.relative_to(root)}@{path.stat().st_mtime_ns}"
+        found[key] = path.read_bytes() if path.is_file() else None
+    return found
+
+
+def _live_sleeper() -> subprocess.Popen:
+    return subprocess.Popen(["sleep", "600"], stdin=subprocess.DEVNULL)
+
+
+def _dead_pid_and_start() -> tuple[int, float]:
+    from backseat_harness import db as db_mod
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    start = db_mod.process_start(proc.pid)
+    proc.wait()
+    return proc.pid, start
+
+
+def _plant_claim(ws: Path, slug: str, **fields) -> Path:
+    """Write ``running.json`` for ``slug`` with the given record fields."""
+    from backseat_harness import jobrun
+
+    defaults = {"run": "20260101-050000", "started_at": time.time() - 60, "timeout_s": 1800.0}
+    path = jobrun.runs_dir(ws, slug) / jobrun.RUNNING_NAME
+    jobrun.write_record(path, jobrun.RunRecord(**{**defaults, **fields}))
+    return path
+
+
+def _plant_run(ws: Path, slug: str, name: str, **fields) -> Path:
+    """A published run directory with a ``run.json`` of the given fields."""
+    from backseat_harness import jobrun
+
+    run_dir = jobrun.runs_dir(ws, slug) / name
+    run_dir.mkdir(parents=True)
+    base = {"run": name, "started_at": time.time() - 3600, "timeout_s": 1800.0,
+            "runner_pid": 1, "runner_start": 1.0, "outcome": "ok", "exit_code": 0}
+    jobrun.write_record(run_dir / jobrun.RECORD_NAME, jobrun.RunRecord(**{**base, **fields}))
+    return run_dir
+
+
+@_posix_scripts
+def test_the_jobs_table_labels_each_job_by_its_last_run(monkeypatch, workspace: Path):
+    from backseat_harness import jobrun
+
+    ws_id = _register_workspace(workspace)
+    _stub_chat_history(monkeypatch, [], {})
+    # Three real runs: the table reads what run_job itself wrote.
+    _script_job(workspace, "real-ok", "echo hello jobs\n")
+    _script_job(workspace, "real-failed", "exit 7\n")
+    _script_job(workspace, "real-timeout", "sleep 600\n")
+    assert jobrun.run_job(workspace, "real-ok").outcome == "ok"
+    assert jobrun.run_job(workspace, "real-failed").exit_code == 7
+    assert jobrun.run_job(workspace, "real-timeout", timeout_s=0.5).outcome == "timeout"
+    # Hand-written states a real run cannot be made to hold still in.
+    _script_job(workspace, "no-status")
+    _plant_run(workspace, "no-status", "20260101-060000", outcome="failed", exit_code=None)
+    _script_job(workspace, "empty-newest")
+    _plant_run(workspace, "empty-newest", "20260101-060000")
+    (jobrun.runs_dir(workspace, "empty-newest") / "20260102-060000").mkdir()  # no run.json
+    _script_job(workspace, "orphan-dead")
+    dead_pid, dead_start = _dead_pid_and_start()
+    _plant_claim(workspace, "orphan-dead", runner_pid=dead_pid, runner_start=dead_start)
+    _script_job(workspace, "never-run")
+    goal_only = workspace / ".backseat" / "jobs" / "goal-only"
+    goal_only.mkdir(parents=True)
+    (goal_only / "job.toml").write_text('schedule = "hourly"\n', encoding="utf-8")
+    (goal_only / "goal.md").write_text("Review.\n", encoding="utf-8")
+    invalid = workspace / ".backseat" / "jobs" / "invalid"
+    invalid.mkdir(parents=True)
+    (invalid / "job.toml").write_text('schedule = "hourly"\n', encoding="utf-8")
+    from backseat_harness import db as db_mod
+
+    live = [_live_sleeper(), _live_sleeper()]
+    try:
+        _script_job(workspace, "running")
+        _plant_claim(
+            workspace, "running", runner_pid=live[0].pid,
+            runner_start=db_mod.process_start(live[0].pid),
+        )
+        _script_job(workspace, "orphan-live")  # past its timeout and grace, script still up
+        _plant_claim(
+            workspace, "orphan-live", started_at=time.time() - 5000,
+            runner_pid=dead_pid, runner_start=dead_start,
+            script_pid=live[1].pid, script_start=db_mod.process_start(live[1].pid),
+        )
+
+        with _client() as client:
+            resp = client.get(f"/ws/{ws_id}")
+            assert resp.status_code == 200
+            rows = _jobs_rows(resp.text)
+            expected = {
+                "real-ok": "ok (exit 0)", "real-failed": "failed (exit 7)",
+                "real-timeout": "timed out", "no-status": "failed (no exit status)",
+                "empty-newest": "ok (exit 0)", "orphan-dead": "orphaned",
+                "orphan-live": "orphaned", "running": "running", "never-run": "never run",
+            }
+            assert set(rows) == {*expected, "goal-only"}  # the invalid job has no row
+            for slug, label in expected.items():
+                assert rows[slug][1].startswith(label), (slug, rows[slug])
+            assert rows["never-run"][1] == "never run"  # no time to show
+            assert rows["real-ok"][1] != "ok (exit 0)"  # the start time rides along
+            assert rows["goal-only"][1:] == ["—", "—"]
+            # Logs: a link exactly where the run directory exists.
+            for slug in expected.keys() - {"never-run"}:
+                assert rows[slug][2] == "Logs", slug
+            assert rows["never-run"][2] == "—"
+            href = f"/ws/{ws_id}/files/.backseat/job-runs/real-ok/"
+            assert f'<a href="{href}">Logs</a>' in resp.text
+            # The link resolves, lists the run, and serves its log as text.
+            run = jobrun.list_runs(jobrun.runs_dir(workspace, "real-ok"))[0].name
+            listing = client.get(href)
+            assert listing.status_code == 200 and run in listing.text
+            log = client.get(f"{href}{run}/stdout.log")
+            assert log.status_code == 200 and log.text == "hello jobs\n"
+            assert log.headers["content-type"].startswith("text/plain")
+    finally:
+        for proc in live:
+            proc.kill()
+            proc.wait()
+
+
+def test_the_jobs_section_sits_between_completed_tasks_and_other_chats(
+    monkeypatch, workspace: Path
+):
+    ws_id = _register_workspace(workspace)
+    _stub_chat_history(monkeypatch, [], {})
+    _script_job(workspace, "nightly")
+
+    with _client() as client:
+        html = client.get(f"/ws/{ws_id}").text
+
+    order = [html.index(h) for h in ("<h4>Active tasks</h4>", "<h4>Completed tasks</h4>",
+                                     "<h4>Jobs</h4>", "<h4>Other chats</h4>")]
+    assert order == sorted(order)
+    # A job row has no page of its own: nothing to click through to, so no pointer row.
+    assert "data-href" not in _section(html, "<h4>Jobs</h4>")
+
+
+@pytest.mark.parametrize("invalid_only", [False, True])
+def test_a_workspace_with_no_valid_jobs_says_no_jobs(
+    monkeypatch, workspace: Path, invalid_only: bool
+):
+    ws_id = _register_workspace(workspace)
+    _stub_chat_history(monkeypatch, [], {})
+    if invalid_only:
+        bad = workspace / ".backseat" / "jobs" / "bad"
+        bad.mkdir(parents=True)
+        (bad / "job.toml").write_text('schedule = "hourly"\n', encoding="utf-8")
+
+    with _client() as client:
+        html = client.get(f"/ws/{ws_id}").text
+
+    section = _section(html, "<h4>Jobs</h4>")
+    assert '<tr class="empty-row">' in section and "No jobs." in section
+    assert 'colspan="3"' in section
+
+
+@_posix_scripts
+def test_loading_the_page_never_kills_an_orphan_or_writes_under_backseat(
+    monkeypatch, workspace: Path
+):
+    """A claim past its timeout that still names a live script is what the next run
+    would kill. The page only reads it."""
+    from backseat_harness import db as db_mod
+
+    ws_id = _register_workspace(workspace)
+    _stub_chat_history(monkeypatch, [], {})
+    _script_job(workspace, "stuck")
+    dead_pid, dead_start = _dead_pid_and_start()
+    script = _live_sleeper()
+    try:
+        claim = _plant_claim(
+            workspace, "stuck", started_at=time.time() - 5000,
+            runner_pid=dead_pid, runner_start=dead_start,
+            script_pid=script.pid, script_start=db_mod.process_start(script.pid),
+        )
+        before = _snapshot(workspace / ".backseat")
+        claim_bytes = claim.read_bytes()
+
+        with _client() as client:
+            first = client.get(f"/ws/{ws_id}")
+            second = client.get(f"/ws/{ws_id}")
+
+        assert _jobs_rows(first.text)["stuck"][1].startswith("orphaned")
+        assert _jobs_rows(second.text)["stuck"][1].startswith("orphaned")
+        assert script.poll() is None  # still running: nothing was killed
+        assert claim.read_bytes() == claim_bytes
+        assert _snapshot(workspace / ".backseat") == before  # no file written, touched or removed
+    finally:
+        script.kill()
+        script.wait()
+
+
+def test_a_job_directory_that_cannot_be_read_costs_only_its_own_row(
+    monkeypatch, workspace: Path
+):
+    from backseat_harness import jobrun
+
+    ws_id = _register_workspace(workspace)
+    _stub_chat_history(monkeypatch, [], {})
+    _script_job(workspace, "locked")
+    _script_job(workspace, "fine")
+    real = jobrun.run_status
+
+    def flaky(ws, slug, now):
+        if slug == "locked":
+            raise PermissionError("denied")
+        return real(ws, slug, now)
+
+    monkeypatch.setattr(jobrun, "run_status", flaky)
+
+    with _client() as client:
+        resp = client.get(f"/ws/{ws_id}")
+
+    assert resp.status_code == 200
+    rows = _jobs_rows(resp.text)
+    assert rows["locked"][1] == "unreadable" and rows["fine"][1] == "never run"
+    assert "<h4>Other chats</h4>" in resp.text
+
+
+def test_a_slug_with_a_space_links_to_its_quoted_log_directory(monkeypatch, workspace: Path):
+    ws_id = _register_workspace(workspace)
+    _stub_chat_history(monkeypatch, [], {})
+    _script_job(workspace, "two words")
+    _plant_run(workspace, "two words", "20260101-060000")
+
+    with _client() as client:
+        resp = client.get(f"/ws/{ws_id}")
+        href = f"/ws/{ws_id}/files/.backseat/job-runs/two%20words/"
+        assert f'<a href="{href}">Logs</a>' in resp.text
+        listing = client.get(href)
+
+    assert listing.status_code == 200 and "20260101-060000" in listing.text

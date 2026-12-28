@@ -143,6 +143,32 @@
 </section>
 
 <section>
+  <h4>Jobs</h4>
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Job</th>
+        <th>Last run</th>
+        <th>Logs</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for j in job_rows %}
+      <tr>
+        <td>{{ j.slug }}</td>
+        <td>{% if j.last_run %}{{ j.last_run }}{% if j.last_run_at %} <small>{{ j.last_run_at | format_datetime }}</small>{% endif %}{% else %}—{% endif %}</td>
+        <td>{% if j.logs_path %}<a href="/ws/{{ ws_id }}/files/{{ j.logs_path }}">Logs</a>{% else %}—{% endif %}</td>
+      </tr>
+      {% else %}
+      <tr class="empty-row">
+        <td colspan="3">No jobs.</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section>
   <h4>Other chats</h4>
   <table class="data-table">
     <thead>

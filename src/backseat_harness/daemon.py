@@ -65,7 +65,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from backseat_harness import config, db, exitwatch, jobs, manager, storage
+from backseat_harness import config, db, exitwatch, jobrun, jobs, manager, storage
 from backseat_harness.config import TaskPaths
 from backseat_harness.models import TaskStatus
 from backseat_harness.scheduler import FILE_POLL_S, Scheduler
@@ -296,6 +296,23 @@ def _run_argv(
     if brief:
         argv.append(brief)
     return argv
+
+
+#: The stderr of a daemon-spawned job runner, under ``job-runs/[slug]/``. Not a run.
+RUNNER_LOG_NAME = "runner.log"
+#: A ``runner.log`` over this many bytes is truncated, not appended to, at the next spawn.
+RUNNER_LOG_CAP = 64 * 1024
+
+
+def _job_runner_argv(workspace: str, slug: str, *, debug: bool = False) -> list[str]:
+    """argv for a script job's detached runner: ``run-job [slug]`` through :func:`cli_argv`.
+
+    The same command a person types, so a scheduled fire and a manual one share
+    one code path (:func:`jobrun.run_job`). ``--debug`` is a root-level flag and
+    rides before the subcommand, like :func:`_run_argv`'s.
+    """
+    flags = ["--debug"] if debug else []
+    return cli_argv("-C", workspace, *flags, "run-job", slug)
 
 
 def _detach_kwargs() -> dict:
@@ -752,11 +769,19 @@ class Daemon:
             job = jobs.load_job(workspace, slug)
             if job is None:
                 return
-            result = jobs.fire(workspace, slug, now=self._wall())
-            if result is not None:
-                _logger.info("fire workspace=%s slug=%s result=%s", workspace, slug, result)
+            if job.script:
+                # The script may run for minutes: a detached runner owns it, so
+                # the pump never waits. The runner applies the guard and
+                # fires the lane itself; a goal-only job below stays inline.
+                self._spawn_job_runner(workspace, slug)
             else:
-                _logger.info("fire workspace=%s slug=%s held_off (guard held)", workspace, slug)
+                result = jobs.fire(workspace, slug, now=self._wall())
+                if result is not None:
+                    _logger.info("fire workspace=%s slug=%s result=%s", workspace, slug, result)
+                else:
+                    _logger.info(
+                        "fire workspace=%s slug=%s held_off (guard held)", workspace, slug
+                    )
             self._arm(
                 trigger_job(workspace, slug),
                 self._deadline(job),
@@ -892,3 +917,45 @@ class Daemon:
         finally:
             # The child holds its own inherited copy; ours closes either way.
             log.close()
+
+    def _spawn_job_runner(self, workspace: str, slug: str) -> None:
+        """Background ``backseat-harness run-job [slug]`` for a script job's fire.
+
+        Shaped like :meth:`_spawn`, with no pid watch: the runner owns its claim
+        in ``job-runs/[slug]/`` and a dead one is reconciled by the next run
+        (jobrun.py). Its stderr is the one stream kept, in ``runner.log`` beside
+        the runs; it is opened for truncate when already over
+        :data:`RUNNER_LOG_CAP` and for append otherwise, so the many fires that
+        skip on a live claim cannot grow it without bound.
+
+        Called from :meth:`_fire`'s ``on_fire``, whose re-arm sits below it, and
+        an exception there would lose that re-arm until the next check-in. So an
+        ``OSError`` (``Popen``, or opening the log) is logged and swallowed.
+        """
+        log_path = jobrun.runs_dir(workspace, slug) / RUNNER_LOG_NAME
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                over = log_path.stat().st_size > RUNNER_LOG_CAP
+            except FileNotFoundError:
+                over = False
+            log = log_path.open("wb" if over else "ab")
+            try:
+                proc = subprocess.Popen(
+                    _job_runner_argv(workspace, slug, debug=self._debug),
+                    cwd=str(workspace),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=log,
+                    **_detach_kwargs(),
+                )
+            finally:
+                log.close()
+        except OSError as exc:
+            _logger.error(
+                "job runner spawn failed workspace=%s slug=%s: %s", workspace, slug, exc
+            )
+            return
+        _logger.info(
+            "spawned job runner workspace=%s slug=%s child_pid=%s", workspace, slug, proc.pid
+        )
