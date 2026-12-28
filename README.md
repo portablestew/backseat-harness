@@ -120,6 +120,7 @@ backseat-harness generate-task --goals-file <path>            # task from a requ
 # .backseat/checklist-template.json: optional steps a new task's first plan starts from
 backseat-harness status <slug>
 backseat-harness list
+backseat-harness run-job <slug>            # fire a job now: script, then its goal
 ```
 
 The daemon runs ready lanes unattended, one at a time per workspace:
@@ -134,6 +135,21 @@ backseat-harness daemon install --uninstall
 The service captures your `PATH` at install time, so a provider CLI installed after `daemon install` is not found by the daemon until you re-run `backseat-harness daemon install`.
 
 Daemon output goes to `~/.backseat/daemon.log`; `daemon run --web` serves the web interface from the same process.
+
+## Jobs
+
+A job is a directory `.backseat/jobs/<slug>/` holding a `job.toml`, an optional `script` and an optional `goal.md`. The daemon fires it on schedule:
+
+```toml
+schedule = "weekly"   # hourly | daily | weekly (weekly also takes day = "mon"), or interval = "2h" instead
+at = "07:30"
+script = "check.sh"   # relative to the job directory; must be directly executable
+timeout = "30m"       # the default; the minimum is 1m
+```
+
+With only a `goal.md`, each fire creates a task lane from the directory. With a `script`, it runs first in the workspace and the goal starts only on exit 0, with the script's stdout tail in the first prompt. The script sees `BACKSEAT_JOB_DIR`, `BACKSEAT_WORKSPACE`, `BACKSEAT_JOB_SLUG`, `BACKSEAT_JOB_RUN_DIR` and `BACKSEAT_PYTHON`. Each run's `run.json`, `stdout.log` and `stderr.log` go under `.backseat/job-runs/<slug>/`, and the newest 10 runs are kept.
+
+`backseat-harness run-job <slug>` does one fire now through the same code and echoes the script's stdout. It exits 0 when the script succeeds or the fire is skipped because the previous run or its lane is unfinished, 1 when the script fails, times out or cannot start, and 2 for an unknown or invalid job. A daemon-run script sees the `PATH` captured at `daemon install`. Scripts run unsandboxed as your user, and their logs are visible in the web file browser.
 
 ## Development
 
