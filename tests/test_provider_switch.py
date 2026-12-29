@@ -950,7 +950,7 @@ def test_a_switch_applies_to_each_session_on_its_own_next_turn(config, task, uui
     # A's turn: a new generation under the new provider, in A's directory, forked from the
     # old provider's store with A's UUID.
     assert (name_a, in_a.cwd, in_a.resume_native_id) == ("other", root / "src/PkgA", None)
-    assert in_a.prompt.startswith(f"<meta>START SESSION {_UA} #2</meta>")
+    assert in_a.prompt.endswith(f"go\n\n<meta>START SESSION {_UA} #2</meta>")
     assert "PRIOR OF aaaa" in in_a.prompt
     assert ("fork", _UA, "fake_history") in uuid_reads
     # B is untouched until its own turn: still the old provider, one generation.
@@ -961,7 +961,7 @@ def test_a_switch_applies_to_each_session_on_its_own_next_turn(config, task, uui
     ]
     # B's own turn switches it, reading B's chain from the old store.
     assert (name_b, in_b.cwd, in_b.resume_native_id) == ("other", root / "src/PkgB", None)
-    assert in_b.prompt.startswith(f"<meta>START SESSION {_UB} #2</meta>")
+    assert in_b.prompt.endswith(f"to B\n\n<meta>START SESSION {_UB} #2</meta>")
     assert "PRIOR OF bbbb" in in_b.prompt
     assert ("fork", _UB, "fake_history") in uuid_reads
     saved = json.loads(paths.binding.read_text(encoding="utf-8"))["sessions"]
@@ -1041,7 +1041,7 @@ def test_an_empty_switch_fork_is_reported(config, task, capsys):
     ((name, prompt, resume),) = seen
     # The switch still happens, as a new chat with only the marker and the prompt.
     assert (name, resume) == ("other", None)
-    assert "#2" in prompt and prompt.endswith("step 2")
+    assert prompt == "step 2\n\n<meta>START SESSION root-1 #2</meta>"
     assert "Prior session" not in prompt
     assert _disk(paths)["generations"][-1]["provider"] == "other"
     notice = "the prior session's fork from 'fake' came back empty for cwd '.'"

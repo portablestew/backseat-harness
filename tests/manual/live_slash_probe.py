@@ -1,10 +1,14 @@
 """Live probe: does a first prompt that starts with a slash command still run it?
 
 A managed session's first prompt carries the ``<meta>START SESSION <uuid> #n</meta>``
-marker today as its FIRST line (``marker.prepend_marker``). A CLI dispatches a slash
+marker. When this probe was written the marker was the FIRST line; since the change it
+motivated, ``marker.append_marker`` writes it as the LAST line. A CLI dispatches a slash
 command or skill only when the prompt STARTS with it, so a task whose operator prompt
-begins ``/some-skill ...`` loses the skill. Two ways out are open, and this probe decides
-between them on real CLIs (the design is
+began ``/some-skill ...`` lost the CLI's dispatch of the command while the marker came
+first. The skill still ran in the probe's marker-first control run (R0), on both
+providers, because the model loaded it; only claude's dispatch of the command (R1,
+marker last) differs. Two ways out were open, and this probe decided between them on
+real CLIs (the design is
 ``.backseat/tasks/slash-command-first-prompt/docs/1-research.md`` section 4):
 
   approach 1  move the marker to the END of the prompt;
@@ -15,11 +19,12 @@ It drives the adapters' own ``build_command`` and ``spawn.run_turn`` (no copy of
 argv), with the real ``HOME`` because the CLIs' logins and session stores live there.
 It runs in a throwaway workspace that holds one throwaway skill whose body, and nowhere
 else, holds a random nonce. The prompts never contain the nonce, so a reply that holds it
-proves the skill body reached the model.
+proves the skill body reached the model. The runs build their prompts from
+``format_marker``, so the driver keeps working as a regression probe for later CLI versions.
 
 Runs (``R1n`` is claude only; ``M`` is the marker line)::
 
-    R0   M, blank line, /S alpha beta        today's layout, the control
+    R0   M, blank line, /S alpha beta        the layout before the change, the control
     R1   /S alpha beta, blank line, M        approach 1
     R1n  /S alpha beta, blank line, M, \\n   approach 1 with a final newline (claude)
     R2   turn 1: M alone; turn 2 (resumed): /S alpha beta        the fallback

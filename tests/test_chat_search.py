@@ -10,7 +10,10 @@ session's ``provider:conversation_id`` for the CLI's ``--plan``.
 
 from __future__ import annotations
 
-from backseat_harness import marker
+from chat_mother_forker.models import Conversation, ConversationRef, Message, Role
+from chat_mother_forker.turns import render_conversation
+
+from backseat_harness import compact, marker
 from backseat_harness.web.services import chat_search as chat_search_service
 from backseat_harness.web.services.chat_search import SessionSearchResult
 
@@ -117,6 +120,91 @@ def test_search_all_sessions_later_turn_quoting_the_marker_is_not_a_plan(
 
     assert row.plan_uuid == ""
     assert row.classification == "other"
+
+
+def test_search_all_sessions_reads_a_trailing_marker(monkeypatch):
+    """The marker is the last line of the first user message since the harness appends
+    it. kiro stores that prompt as typed; claude, when it dispatches a slash command,
+    stores a wrapper with the marker inside ``<command-args>`` (and again in the skill
+    body). Both still bind to the task, by its UUID."""
+    marker_line = marker.format_marker(OTHER_UUID, 1)
+    kiro = (
+        "## USER\nUSER\n> /bsprobe-3d1cd65a alpha beta\n> \n"
+        f"> {marker_line}\n\n"
+        "## ASSISTANT\nASSISTANT\n> BSPROBE-OK first=alpha\n"
+    )
+    claude = (
+        "## USER\nUSER\n"
+        "> <command-message>bsprobe-e578f1e7</command-message>\n"
+        "> <command-name>/bsprobe-e578f1e7</command-name>\n"
+        f"> <command-args>alpha beta\n> \n> {marker_line}</command-args>\n\n"
+        "USER\n> Base directory for this skill: /tmp/x/.claude/skills/bsprobe-e578f1e7\n> \n"
+        f"> ARGUMENTS: alpha beta\n> \n> {marker_line}\n\n"
+        "## ASSISTANT\nASSISTANT\n> BSPROBE-OK first=alpha\n"
+    )
+
+    rows = _search(monkeypatch, {"kiro_ide_v2:ses_kiro": kiro, "claude_code:ses_claude": claude})
+
+    by_key = {row.key: row for row in rows}
+    assert set(by_key) == {"kiro_ide_v2:ses_kiro", "claude_code:ses_claude"}
+    for row in by_key.values():
+        assert row.classification == "backseat task"
+        assert row.marker_id == OTHER_UUID
+
+
+def test_search_all_sessions_reads_a_compaction_generation_marked_last(monkeypatch):
+    """A compaction generation's first user message is the fork of the previous
+    generation, the operator's prompt, then the new marker. The fork quotes the older
+    marker and holds its own ``## USER`` / ``## ASSISTANT`` headers, so the first user
+    message ends where it does only because chat-mother-forker quotes every line of a
+    message it renders: an unquoted fork header would end the region ahead of the
+    marker, and the session would classify as an ordinary chat.
+
+    The stored text is rendered by chat-mother-forker itself, from the prompt the loop
+    builds (``build_compacted_prompt`` and ``append_marker``); the readers are the real
+    ones.
+    """
+    ref = ConversationRef("claude_code", "ses_prior", "locator", 1.0)
+    prior = Conversation(
+        ref,
+        [
+            Message(Role.USER, marker.append_marker(OTHER_UUID, 1, "first step")),
+            Message(Role.ASSISTANT, "first step done"),
+        ],
+    )
+    fork = render_conversation(prior, truncate=False)
+    prompt = marker.append_marker(
+        OTHER_UUID,
+        2,
+        "\n\n".join(compact.build_compacted_prompt(fork, "second step")),
+    )
+    stored = render_conversation(
+        Conversation(ref, [Message(Role.USER, prompt), Message(Role.ASSISTANT, "ok")]),
+        truncate=False,
+    )
+    older, newest = marker.format_marker(OTHER_UUID, 1), marker.format_marker(OTHER_UUID, 2)
+
+    # The shape under test: the fork's assistant header is inside the first user message
+    # and quoted, and the new marker is the message's last line.
+    assert "> ## ASSISTANT" in stored
+    assert f"> > {older}" in stored
+    assert f"> {newest}" in stored
+    assert stored.index(f"> > {older}") < stored.index(f"> {newest}")
+    head = chat_search_service._first_user_message(stored)
+    assert head.rstrip().endswith(f"> {newest}")
+
+    # The newest marker wins over the older one the fork quotes ahead of it.
+    assert marker.parse_marker(head) == (OTHER_UUID, 2)
+    assert chat_search_service.classify_session(stored) == "backseat task"
+
+    [row] = _search(monkeypatch, {"claude_code:ses_new": stored})
+    assert row.classification == "backseat task"
+    assert row.marker_id == OTHER_UUID
+    # No marker line in the excerpt. For this shape the excerpt is empty: the first
+    # ``## USER`` body holds only the role label before the fork's own header (the same
+    # with the marker first), so this guards against a marker leaking into it.
+    assert "<meta>" not in row.prompt
+    assert "<meta>" not in chat_search_service._prompt_excerpt(stored, limit=len(stored) + 1)
 
 
 def test_resolve_plan_source_key_returns_the_matching_session_key(monkeypatch):

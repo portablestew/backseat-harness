@@ -1,6 +1,7 @@
 from backseat_harness.marker import (
     OPERATOR_SESSION_RE,
     PLAN_SESSION_RE,
+    append_marker,
     format_ask_marker,
     format_marker,
     format_operator_marker,
@@ -10,13 +11,12 @@ from backseat_harness.marker import (
     parse_marker,
     parse_operator_marker,
     parse_plan_marker,
-    prepend_marker,
 )
 
 
 def test_roundtrip():
     root = new_root_uuid()
-    text = prepend_marker(root, 3, "do the thing")
+    text = append_marker(root, 3, "do the thing")
     parsed = parse_marker(text)
     assert parsed == (root, 3)
 
@@ -30,18 +30,39 @@ def test_parse_absent():
     assert parse_marker("no marker here") is None
 
 
-def test_prepend_puts_marker_first():
+def test_append_puts_the_marker_last_on_its_own_line():
     root = new_root_uuid()
-    text = prepend_marker(root, 2, "prompt body")
-    assert text.startswith("<meta>START SESSION")
-    assert text.rstrip().endswith("prompt body")
+    text = append_marker(root, 2, "prompt body")
+    assert text == f"prompt body\n\n<meta>START SESSION {root} #2</meta>"
+
+
+def test_append_keeps_a_leading_slash_command_first():
+    root = new_root_uuid()
+    text = append_marker(root, 1, "/skill a b")
+    assert text.startswith("/skill a b\n")
+    assert text.splitlines()[-1] == format_marker(root, 1)
+
+
+def test_parse_marker_returns_the_last_marker_in_the_text():
+    root = new_root_uuid()
+    other = new_root_uuid()
+    # A different task's marker and the session's own older one sit ahead of its
+    # own newest marker: the reader matches the writer, which puts its marker last.
+    text = (
+        f"quoted {format_marker(other, 7)}\n"
+        f"{format_marker(root, 1)}\n\n"
+        f"{append_marker(root, 2, 'the next prompt')}"
+    )
+    assert parse_marker(text) == (root, 2)
+    # A session stored before the marker moved has it as its first line, alone.
+    assert parse_marker(f"{format_marker(root, 3)}\n\nthe prompt") == (root, 3)
 
 
 def test_redact_removes_root_uuid_but_keeps_generation():
     from backseat_harness.marker import REDACTED_ROOT, redact
 
     root = new_root_uuid()
-    text = prepend_marker(root, 2, f"see {root} again")
+    text = append_marker(root, 2, f"see {root} again")
     out = redact(text, root)
     assert root not in out
     assert f"<meta>START SESSION {REDACTED_ROOT} #2</meta>" in out

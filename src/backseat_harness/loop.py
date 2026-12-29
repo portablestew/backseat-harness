@@ -704,10 +704,10 @@ def run_task(
 
         if pending_reset:
             # Operator abandoned the session chat: fresh session, no fork, no
-            # resume -- only the marker and the next prompt.
+            # resume -- only the next prompt and the marker.
             new_n = (gen.n + 1) if gen else 1
             binding = _advance(binding, new_n, decision.effective)
-            prompt = marker_mod.prepend_marker(session.root_uuid, new_n, lane_prompt)
+            prompt = marker_mod.append_marker(session.root_uuid, new_n, lane_prompt)
             pending_reset = False
         elif gen and (decision.switching or compact_mod.should_compact(transcript_bytes, config)):
             # A provider switch is a second cause of the same boundary. The cap
@@ -760,12 +760,12 @@ def run_task(
                         fork_text, pending_prompt, origin=origin
                     )
                     prompt = "\n\n".join(messages)
-                    prompt = marker_mod.prepend_marker(session.root_uuid, gen.n + 1, prompt)
+                    prompt = marker_mod.append_marker(session.root_uuid, gen.n + 1, prompt)
             # else: over budget on generations; proceed without compacting.
         elif gen is None:
             # First ever turn: apply the marker to establish identity.
             binding = _advance(binding, 1, decision.effective)
-            prompt = marker_mod.prepend_marker(session.root_uuid, 1, lane_prompt)
+            prompt = marker_mod.append_marker(session.root_uuid, 1, lane_prompt)
 
         # The directory and the id to resume come from one helper, off the session
         # as the decision above left it, so no spawn pairs an id with a directory
@@ -791,7 +791,7 @@ def run_task(
             and resume_id is None
             and prompt == lane_prompt
         ):
-            prompt = marker_mod.prepend_marker(session.root_uuid, gen.n, lane_prompt)
+            prompt = marker_mod.append_marker(session.root_uuid, gen.n, lane_prompt)
 
         # --- Provider switch notice (D6): on any turn whose new chat runs under a
         # different CLI than its owner's. Logged now, merged into this turn's review.

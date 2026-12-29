@@ -2582,7 +2582,7 @@ def test_completed_tasks_and_other_chats_render_their_empty_states(
 
 
 def test_prompt_excerpt_normalizes_and_truncates():
-    """The prompt string: leading <meta> markers dropped, first ``## USER``
+    """The prompt string: <meta> marker lines dropped, first ``## USER``
     turn body preferred, leading blank lines and a bare ``USER`` role label
     skipped, newlines/tabs collapsed to spaces, cut at 120 chars with "..."
     appended when truncated, whole-text fallback without headers (owner
@@ -2604,6 +2604,42 @@ def test_prompt_excerpt_normalizes_and_truncates():
     # A bare "USER" leading line and leading empty lines are skipped.
     assert excerpt("USER\n\nhello there") == "hello there"
     assert excerpt("\n\n  \nUSER\ncontent") == "content"
+
+
+# The first user message of the probe sessions (2-probe.md 5.5), with the marker last.
+# kiro stores the prompt as typed: the marker is a line of its own.
+_KIRO_TRAILING = (
+    "## USER\nUSER\n> /bsprobe-3d1cd65a alpha beta\n> \n"
+    f"> {_MARKER}\n\n"
+    "## ASSISTANT\nASSISTANT\n> BSPROBE-OK first=alpha\n"
+)
+# claude dispatched the command: it stores a wrapper whose <command-args> hold the
+# marker, and the skill body, which ends with the same arguments.
+_CLAUDE_DISPATCHED = (
+    "## USER\nUSER\n"
+    "> <command-message>bsprobe-e578f1e7</command-message>\n"
+    "> <command-name>/bsprobe-e578f1e7</command-name>\n"
+    f"> <command-args>alpha beta\n> \n> {_MARKER}</command-args>\n\n"
+    "USER\n> Base directory for this skill: /tmp/x/.claude/skills/bsprobe-e578f1e7\n> \n"
+    "> Reply with exactly one line and nothing else.\n> \n> \n"
+    f"> ARGUMENTS: alpha beta\n> \n> {_MARKER}\n\n"
+    "## ASSISTANT\nASSISTANT\n> BSPROBE-OK first=alpha\n"
+)
+
+
+def test_prompt_excerpt_hides_a_trailing_marker_line():
+    """A marker alone on the last line is harness identity, not prompt text. claude's
+    command wrapper puts ``</command-args>`` on the marker's line, so there the marker
+    is not a line of its own: the excerpt shows the wrapper as stored (an accepted
+    limit; the excerpt is display text only)."""
+    excerpt = chat_search_service._prompt_excerpt
+
+    assert excerpt(f"## USER\nUSER\n> go\n> \n> {_MARKER}\n\n") == "go"
+    assert excerpt(_KIRO_TRAILING) == "/bsprobe-3d1cd65a alpha beta"
+
+    wrapped = excerpt(_CLAUDE_DISPATCHED)
+    assert wrapped.startswith("<command-message>")
+    assert "<meta>" in excerpt(_CLAUDE_DISPATCHED, limit=len(_CLAUDE_DISPATCHED))
 
 
 def test_prompt_excerpt_strips_blockquote_prefix():
@@ -4690,16 +4726,24 @@ def test_classification_reads_only_the_first_user_message():
 
 
 def test_classification_accepts_the_real_first_user_message_shapes():
-    """The three session families as they are stored: the managed marker on the
-    first line of the first user message, and the operator/manager tags after
-    the persona their invoker prepends -- still inside that same message."""
+    """The three session families as they are stored: the managed marker inside
+    the first user message (on its last line since the harness appends it, on
+    its first line in sessions stored before that), and the operator/manager
+    tags after the persona their invoker prepends -- still inside that same
+    message."""
     classify = chat_search_service.classify_session
 
+    # Stored before the marker moved: first line.
     managed = (
         f"## USER\nUSER\n> {_MARKER}\n>\n> go\n\n"
         "## ASSISTANT\nASSISTANT\n> done\n"
     )
     assert classify(managed) == "backseat task"
+
+    # Stored since: last line, as kiro stores the prompt and as claude stores a plain one.
+    assert classify(_KIRO_TRAILING) == "backseat task"
+    # claude's command wrapper, which holds the marker twice (see _CLAUDE_DISPATCHED).
+    assert classify(_CLAUDE_DISPATCHED) == "backseat task"
 
     operator = (
         "## USER\nUSER\n> # backseat-harness: operator persona\n> review it\n>\n"

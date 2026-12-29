@@ -31,7 +31,7 @@ from contextlib import redirect_stderr
 from dataclasses import replace
 from pathlib import Path
 
-from backseat_harness import history, storage
+from backseat_harness import history, marker, storage
 from backseat_harness.config import Config
 from backseat_harness.loop import run_task
 from backseat_harness.providers import get_provider
@@ -51,6 +51,16 @@ def _stub_history() -> None:
     history.fork_session = lambda search, provider: "PRIOR MANAGED TRANSCRIPT (stubbed)"
     history.find_session = lambda search, provider: None
     history.load_full_transcript = lambda search, provider: ""
+
+
+def _effective(prompt: str) -> tuple[str, str | None]:
+    """The prompt the cap counts, and the marker line the loop appended to it (or None)."""
+    parsed = marker.parse_marker(prompt)
+    if parsed is not None:
+        line = marker.format_marker(*parsed)
+        if prompt.endswith("\n\n" + line):
+            return prompt[: -len(line) - 2], line
+    return prompt, None
 
 
 def _lane(ws: Path, slug: str, steps: dict, **cfg_kwargs) -> tuple[Config, str, object]:
@@ -251,13 +261,12 @@ def problem_cap(ws: Path) -> None:
     print("--- prompts actually sent, one per turn ------------------------------")
     # The cap counts the *effective* prompt, so that is what is compared here.
     # The spawned text is not identical: turn 1 carries the session marker the
-    # loop prepends to establish identity, so the two differ by that line alone.
+    # loop appends to establish identity, so the two differ by that line alone.
     for index, spec in enumerate(seen, start=1):
-        head = spec.prompt.split("\n\n")[0]
-        body = spec.prompt.rsplit("\n\n", 1)[-1]
+        body, marker_line = _effective(spec.prompt)
         print(f"  turn {index} effective : {body!r}")
-        print(f"  turn {index} first line: {head!r}")
-    bodies = [s.prompt.rsplit("\n\n", 1)[-1] for s in seen]
+        print(f"  turn {index} marker line: {marker_line!r}")
+    bodies = [_effective(s.prompt)[0] for s in seen]
     print(f"  distinct EFFECTIVE prompts : {len(set(bodies))}  <- what the cap counts")
     print(f"  distinct SPAWNED  prompts  : {len({s.prompt for s in seen})}  (marker on turn 1)")
     print()

@@ -65,9 +65,9 @@ def _first_user_message(text: str) -> str:
     there is nothing to bound it with.
 
     Note the marker is not always the *first line* of that message: a managed
-    turn puts it there (``marker.prepend_marker``), while the operator and the
-    manager get the persona prepended ahead of the tagged prompt
-    (``cli._make_oneshot_invoker``). The region, not a line, is the unit.
+    turn puts it on the last line (``marker.append_marker``), while the operator
+    and the manager have it after the persona (``cli._make_oneshot_invoker``).
+    The region, not a line, is the unit.
     """
     m = _ASSISTANT_TURN_RE.search(text)
     return text[: m.start()] if m else text
@@ -88,6 +88,10 @@ def _prompt_excerpt(text: str, limit: int = 120) -> str:
        starts at the actual prompt text.
     4. Collapse runs of whitespace into single spaces.
     5. Cut to ``limit`` characters and append ``"..."`` when text was dropped.
+
+    Only a marker alone on its line is dropped: one that shares its line with other
+    text, as in claude's ``<command-args>`` wrapper of a dispatched slash command,
+    is kept.
     """
     if not text:
         return ""

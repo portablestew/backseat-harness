@@ -40,10 +40,11 @@ def build_compacted_prompt(
 ) -> list[str]:
     """Return the ordered messages for a compacted generation's first turn.
 
-    The fork is a separate leading message; the real instruction is last so the
-    model weights it most. The marker is applied by the caller (loop) to the
-    first message. ``origin`` names the provider the fork came from when a
-    provider switch carried it across; left None, the header is today's.
+    The fork is a separate leading message and the real instruction follows it.
+    The caller (loop) appends the marker after the last message, so the
+    instruction is the last text ahead of the marker line. ``origin`` names the
+    provider the fork came from when a provider switch carried it across; left
+    None, the header is today's.
     """
     messages: list[str] = []
     if fork_text.strip():

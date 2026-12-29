@@ -135,7 +135,7 @@ def test_an_exhausted_budget_on_a_bad_cwd_is_the_loops_own_problem(config, task)
     assert _saved_steps(paths) == {}
     # The problem re-sent the prompt, still at the root; the bad directory was never used.
     assert [spec.cwd for spec in runner.specs] == [config.workspace_root] * 2
-    assert [spec.prompt.endswith("go") for spec in runner.specs] == [True, True]
+    assert [spec.prompt.split("\n\n")[0] for spec in runner.specs] == ["go"] * 2
 
 
 def test_the_cwd_complaint_shares_the_budget_and_accumulates(config, task, capsys):
@@ -338,11 +338,11 @@ def _dir(config, key: str):
 
 
 def _marked(spec) -> tuple[str, int] | None:
-    """``(root uuid, n)`` of the marker a spec's prompt starts with, or None."""
+    """``(root uuid, n)`` of the marker a spec's prompt ends with, or None."""
     parsed = marker_mod.parse_marker(spec.prompt)
     if parsed is None:
         return None
-    assert spec.prompt.startswith(marker_mod.format_marker(*parsed))
+    assert spec.prompt.endswith(marker_mod.format_marker(*parsed))
     return parsed
 
 
@@ -386,7 +386,7 @@ def test_a_new_cwd_starts_a_fresh_session(config, task):
     new_uuid, new_n = _marked(second)
     assert (n, new_n) == (1, 1)
     assert new_uuid != root_uuid
-    assert second.prompt == marker_mod.prepend_marker(new_uuid, 1, "in A")
+    assert second.prompt == marker_mod.append_marker(new_uuid, 1, "in A")
     binding = storage.load_binding(paths)
     assert set(binding.sessions) == {".", A}
     assert binding.current_cwd == A
@@ -772,7 +772,7 @@ def test_reset_touches_only_the_targeted_session(config, task, chats, target):
     # The reset turn: the target's directory, no resume, a new generation with no fork.
     assert reset_turn.cwd == dirs[target]
     assert reset_turn.resume_native_id is None
-    assert reset_turn.prompt == marker_mod.prepend_marker(uuid[target], 2, "fresh start")
+    assert reset_turn.prompt == marker_mod.append_marker(uuid[target], 2, "fresh start")
     assert "chat in" not in reset_turn.prompt
     after = _saved_binding(paths)["sessions"]
     assert [g[0] for g in _gens(after[target])] == [1, 2]
@@ -800,7 +800,7 @@ def test_reset_on_a_cwd_with_no_session_changes_nothing(config, task, chats):
     reset_turn = runner.specs[1]
     uuid, n = _marked(reset_turn)
     assert n == 1
-    assert reset_turn.prompt == marker_mod.prepend_marker(uuid, 1, "in A")
+    assert reset_turn.prompt == marker_mod.append_marker(uuid, 1, "in A")
     assert [g.n for g in storage.load_binding(paths).sessions[A].generations] == [1]
 
 
@@ -832,7 +832,7 @@ def test_compaction_follows_the_selected_session(config, task, chats):
     assert _marked(in_a) == (UA, 2)
     assert "chat in A" in in_a.prompt
     assert "chat in B" not in in_a.prompt
-    assert in_a.prompt.endswith("to A")
+    assert in_a.prompt.endswith(f"to A\n\n{marker_mod.format_marker(UA, 2)}")
     # B's next turn resumes its own id, with no marker and no fork.
     assert (back_in_b.cwd, back_in_b.resume_native_id, back_in_b.prompt) == (
         dirs[B], "id-b", "to B",
@@ -840,6 +840,33 @@ def test_compaction_follows_the_selected_session(config, task, chats):
     saved = _saved_binding(paths)["sessions"]
     assert [g[0] for g in _gens(saved[A])] == [1, 2]
     assert [g[0] for g in _gens(saved[B])] == [1]
+
+
+def test_a_compaction_fork_that_quotes_the_older_marker_ends_with_the_new_one(
+    config, task, chats
+):
+    """The fork of generation 1 holds generation 1's own marker. Generation 2's prompt
+    still ends with its own, and the marker read back from it is generation 2's."""
+    slug, paths = task
+    config = replace(config, compact_threshold_bytes=1000)
+    _save_lane(config, paths, A, {A: (UA, [_gen(1, "id-a", size=5000)])})
+    chats.sizes[UA] = 5000
+    quoted = marker_mod.format_marker(UA, 1)
+    chats.forks[UA] = f"## USER\nUSER\n> go\n> \n> {quoted}\n"
+    _dir(config, A)
+    runner = MintingRunner()
+    operator = Operator(paths, [_verdict("done")])
+
+    _run(config, slug, runner, operator, first_prompt="to A")
+
+    (compacted,) = runner.specs
+    assert compacted.resume_native_id is None
+    # The fork reached the prompt with the older marker in it, ahead of the instruction.
+    assert quoted in compacted.prompt
+    assert compacted.prompt.index(quoted) < compacted.prompt.index("to A")
+    assert compacted.prompt.endswith("\n\n" + marker_mod.format_marker(UA, 2))
+    assert marker_mod.parse_marker(compacted.prompt) == (UA, 2)
+    assert [g.n for g in storage.load_binding(paths).sessions[A].generations] == [1, 2]
 
 
 def test_the_operator_reviews_the_session_that_just_ran(config, task, chats):
@@ -949,7 +976,7 @@ def test_a_dead_id_is_cleared_and_remarked_in_its_own_session_only(config, task,
     # B's next spec: B's directory, no id, and the marker with B's UUID and B's n.
     assert in_b_again.cwd == dirs[B]
     assert in_b_again.resume_native_id is None
-    assert in_b_again.prompt == marker_mod.prepend_marker(UB, 1, "to B again")
+    assert in_b_again.prompt == marker_mod.append_marker(UB, 1, "to B again")
     # A's next spec resumes A's id.
     assert back_in_a.cwd == dirs[A]
     assert back_in_a.resume_native_id == "id-a"
@@ -1153,7 +1180,7 @@ def test_a_problem_retry_in_another_cwd_is_not_counted_as_stuck(config, task):
 
     assert result.status is TaskStatus.COMPLETE
     assert [spec.cwd for spec in runner.specs] == [dirs[k] for k in (".", A, B, A, B)]
-    assert [spec.prompt.endswith("go") for spec in runner.specs] == [True] * 5
+    assert [spec.prompt.split("\n\n")[0] for spec in runner.specs] == ["go"] * 5
 
 
 @pytest.mark.parametrize(
@@ -1420,7 +1447,7 @@ def test_an_empty_compaction_fork_waits_one_turn(config, task, chats, capsys):
     assert compacted.resume_native_id is None
     assert _marked(compacted) == (UA, 2)
     assert "chat in A" in compacted.prompt
-    assert compacted.prompt.endswith("second")
+    assert compacted.prompt.endswith(f"second\n\n{marker_mod.format_marker(UA, 2)}")
     assert [g.n for g in storage.load_binding(paths).sessions[A].generations] == [1, 2]
 
 
@@ -1438,7 +1465,7 @@ def test_a_second_empty_fork_compacts_anyway(config, task, chats, capsys):
     assert blind.cwd == dir_a
     assert blind.resume_native_id is None
     assert _marked(blind) == (UA, 2)
-    assert blind.prompt == marker_mod.prepend_marker(UA, 2, "second")
+    assert blind.prompt == marker_mod.append_marker(UA, 2, "second")
     assert "Prior session" not in blind.prompt
     assert [g.n for g in storage.load_binding(paths).sessions[A].generations] == [1, 2]
     err = capsys.readouterr().err

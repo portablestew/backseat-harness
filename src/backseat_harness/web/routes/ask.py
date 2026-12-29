@@ -241,7 +241,7 @@ def seed_ask_session(ws_path: Path, slug: str) -> AskSeed:
     is what the change line compares against. The prompt is the Ask marker
     prepended to the body, so the session's first user message carries the
     marker and classifies as an Ask session (the operator's
-    ``build_prompt``/``prepend_marker`` precedent).
+    ``build_prompt`` precedent).
     """
     paths = TaskPaths(ws_path / ".backseat" / "tasks" / slug)
     stored = read_ask_iteration(paths)

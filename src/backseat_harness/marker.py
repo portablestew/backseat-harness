@@ -1,6 +1,6 @@
 """The ``<meta>`` session markers: portable, provider-independent identity.
 
-Every managed generation's first user message begins with a marker so the
+Every managed generation's first user message ends with a marker line so the
 session chain is reconstructible by search even if the binding cache is lost. A
 stable root UUID identifies the whole task chain; ``#n`` is the generation
 ordinal that increments on compaction.
@@ -140,9 +140,15 @@ def format_marker(root_uuid: str, generation: int) -> str:
     return f"<meta>START SESSION {root_uuid} #{generation}</meta>"
 
 
-def prepend_marker(root_uuid: str, generation: int, prompt: str) -> str:
-    """Return ``prompt`` with the marker as its first line."""
-    return f"{format_marker(root_uuid, generation)}\n\n{prompt}"
+def append_marker(root_uuid: str, generation: int, prompt: str) -> str:
+    """Return ``prompt`` followed by a blank line and the marker, as its last line.
+
+    The prompt itself is not altered, so a prompt that starts with a slash command
+    still starts with it and the CLI can dispatch the command. On claude a dispatched
+    command stores everything after the command name, the marker included, as the
+    command's arguments.
+    """
+    return f"{prompt}\n\n{format_marker(root_uuid, generation)}"
 
 
 def format_operator_marker(slug: str = "", phase: str = "") -> str:
@@ -197,8 +203,13 @@ def redact_all(text: str) -> str:
 
 
 def parse_marker(text: str) -> tuple[str, int] | None:
-    """Extract ``(root_uuid, generation)`` from text, or None if absent."""
-    m = _MARKER_RE.search(text)
-    if not m:
+    """Extract ``(root_uuid, generation)`` from the last marker in ``text``, or None if absent.
+
+    The last one, because ``append_marker`` writes the marker after everything else in the
+    prompt.
+    """
+    matches = list(_MARKER_RE.finditer(text))
+    if not matches:
         return None
+    m = matches[-1]
     return m.group(1), int(m.group(2))

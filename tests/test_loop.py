@@ -96,7 +96,7 @@ def test_single_directory_task_has_one_root_session(config, task):
     assert list(on_disk["sessions"]) == ["."]
     assert all(spec.cwd == config.workspace_root for spec in specs)
     assert specs[0].resume_native_id is None
-    assert specs[0].prompt.startswith(marker_mod.format_marker(root, 1))
+    assert specs[0].prompt == f"step 1\n\n{marker_mod.format_marker(root, 1)}"
     assert specs[1].resume_native_id == "sess-1"
     assert "START SESSION" not in specs[1].prompt
 
@@ -511,8 +511,26 @@ def test_first_turn_applies_marker(config, task):
         return '{"verdict":"done"}'
 
     run_task(slug, config, provider, runner, operator_invoker, first_prompt="hello")
-    assert seen["prompt"].startswith("<meta>START SESSION")
-    assert "hello" in seen["prompt"]
+    root = storage.load_binding(paths).sessions["."].root_uuid
+    assert seen["prompt"] == marker_mod.append_marker(root, 1, "hello")
+
+
+def test_first_turn_keeps_a_leading_slash_command_first(config, task):
+    """The marker follows the prompt, so a CLI still sees the slash command first."""
+    slug, paths = task
+    seen = {}
+
+    def runner(provider, spec):
+        seen["prompt"] = spec.prompt
+        return _managed_runner_ok(provider, spec)
+
+    run_task(
+        slug, config, FakeProvider(), runner, lambda prompt: '{"verdict":"done"}',
+        first_prompt="/my-skill do it",
+    )
+
+    root = storage.load_binding(paths).sessions["."].root_uuid
+    assert seen["prompt"] == "/my-skill do it\n\n" + marker_mod.format_marker(root, 1)
 
 
 def _killed_then_resumed(
@@ -558,8 +576,8 @@ def test_dead_native_id_is_dropped_and_next_turn_is_marked(config, task):
     assert first.resume_native_id is None
     assert second.resume_native_id is None
     assert "--session" not in provider.build_command(second)
-    assert second.prompt.startswith("<meta>START SESSION")
-    assert "step 2" in second.prompt
+    root = storage.load_binding(paths).sessions["."].root_uuid
+    assert second.prompt == f"step 2\n\n{marker_mod.format_marker(root, 1)}"
     assert storage.load_binding(paths).current_session.current.native_id is None
 
 
@@ -576,7 +594,8 @@ def test_failed_turn_with_no_history_session_drops_its_id(config, task):
     )
 
     assert second.resume_native_id is None
-    assert second.prompt.startswith("<meta>START SESSION")
+    root = storage.load_binding(paths).sessions["."].root_uuid
+    assert second.prompt == f"step 2\n\n{marker_mod.format_marker(root, 1)}"
     assert storage.load_binding(paths).current_session.current.native_id is None
 
 
@@ -597,7 +616,7 @@ def test_successful_turn_with_no_history_session_keeps_its_id(config, task):
     )
 
     assert second.resume_native_id == "dead-1"
-    assert not second.prompt.startswith("<meta>START SESSION")
+    assert "START SESSION" not in second.prompt
     assert storage.load_binding(paths).current_session.current.native_id == "dead-1"
 
 
@@ -615,7 +634,7 @@ def test_provider_without_the_capability_keeps_the_dead_id(config, task):
 
     assert first.resume_native_id is None
     assert second.resume_native_id == "dead-1"
-    assert not second.prompt.startswith("<meta>START SESSION")
+    assert "START SESSION" not in second.prompt
     assert storage.load_binding(paths).current_session.current.native_id == "dead-1"
 
 
@@ -630,7 +649,7 @@ def test_provider_without_the_capability_keeps_the_id_after_a_success(config, ta
     )
 
     assert second.resume_native_id == "dead-1"
-    assert not second.prompt.startswith("<meta>START SESSION")
+    assert "START SESSION" not in second.prompt
     assert storage.load_binding(paths).current_session.current.native_id == "dead-1"
 
 
@@ -2652,10 +2671,10 @@ def test_problem_repeat_cap_blocks_before_max_iterations(config, task):
     assert "max_iterations" not in result.reason
     # Every turn re-sent the same prompt, which is what was counted. The cap
     # keys on the *effective* next prompt, so it is unaffected by the marker the
-    # first turn prepends -- hence endswith rather than equality here.
+    # first turn appends -- hence startswith rather than equality for turn 1.
     assert len(prompts) == 3
-    assert all(p.endswith("go") for p in prompts)
-    assert prompts[1] == prompts[2]
+    assert prompts[0].startswith("go\n\n<meta>START SESSION")
+    assert prompts[1] == prompts[2] == "go"
     # The blocking verdict is still on disk and ledgered: the cap is a loop
     # bound, not a refusal to record what the operator said.
     assert storage.load_state(paths, slug).reason == result.reason
@@ -2700,7 +2719,7 @@ def test_problem_repeat_cap_resets_on_continue(config, task):
     # The continue really did change what was sent, so the later PROBLEMs were
     # repeats of "new plan", not of the original prompt. Turn 1's spawned text
     # carries the marker (the cap counts the effective prompt, not that).
-    assert prompts[0].endswith("go")
+    assert prompts[0].startswith("go\n\n<meta>START SESSION")
     assert prompts[1] == prompts[2] == "go"
     assert prompts[3] == prompts[4] == prompts[5] == "new plan"
 
@@ -2740,7 +2759,7 @@ def test_problem_repeat_cap_resets_on_a_differing_prompt(config, task):
     # three more. The differing PROBLEM has to come *after* a repeat, or the
     # counter is already 0 and this proves nothing about resetting.
     assert result.iterations == 5
-    assert prompts[0].endswith("go")
+    assert prompts[0].startswith("go\n\n<meta>START SESSION")
     assert prompts[1] == "go"
     assert prompts[2] == prompts[3] == prompts[4] == "try this instead"
 
@@ -2890,9 +2909,8 @@ def test_new_task_plans_before_first_turn(config, task):
     # First operator call is the plan phase, second reviews turn 1.
     assert "Your task: plan" in prompts[0]
     assert "Your task: review managed turn 1" in prompts[1]
-    # The planned prompt drove the first managed turn, marker applied.
-    assert seen_managed[0].startswith("<meta>START SESSION")
-    assert "research the router" in seen_managed[0]
+    # The planned prompt drove the first managed turn and leads it; the marker follows.
+    assert seen_managed[0].startswith("research the router\n\n<meta>START SESSION")
     # The planned checklist was persisted with titles.
     data = json.loads(paths.checklist.read_text())
     step = data["steps"]["route"]
@@ -3447,6 +3465,12 @@ def _embedded(prompt: str) -> str:
     """The script output between the rules, exactly as the prompt carries it."""
     _, found, rest = prompt.partition(JOB_SCRIPT_STATE)
     assert found, "no 'Job script state:' section"
+    # A marked prompt (a first turn) ends with the marker after the block; a retry does not.
+    parsed = marker_mod.parse_marker(rest)
+    if parsed is not None:
+        tail = "\n\n" + marker_mod.format_marker(*parsed)
+        assert rest.endswith(tail)
+        rest = rest[: -len(tail)]
     assert rest.endswith("\n---")
     return rest[: -len("\n---")]
 
@@ -3464,7 +3488,7 @@ def test_a_job_lane_with_script_output_gets_the_block_once(config):
     expected = (
         f"step 1\n\n{JOB_NOTE}\n\nJob script state:\n---\n3 files changed\nall green\n\n---"
     )
-    assert specs[0].prompt == marker_mod.prepend_marker(_root_uuid(paths), 1, expected)
+    assert specs[0].prompt == marker_mod.append_marker(_root_uuid(paths), 1, expected)
     # The resumed turn is the operator's text alone: no marker, no block.
     assert specs[1].prompt == "step 2"
 
@@ -3474,7 +3498,7 @@ def test_a_job_lane_without_a_script_gets_the_note_alone(config):
 
     specs = _job_runs(config, slug, [_DONE])
 
-    assert specs[0].prompt == marker_mod.prepend_marker(
+    assert specs[0].prompt == marker_mod.append_marker(
         _root_uuid(paths), 1, f"step 1\n\n{JOB_NOTE}"
     )
     assert "Job script state:" not in specs[0].prompt
@@ -3488,12 +3512,12 @@ def test_a_script_that_printed_nothing_says_so(config):
     assert _embedded(specs[0].prompt) == "(the script printed nothing)"
 
 
-def test_an_ordinary_lanes_first_prompt_is_the_marker_and_the_operators_text(config, task):
+def test_an_ordinary_lanes_first_prompt_is_the_operators_text_and_the_marker(config, task):
     slug, paths = task
 
     specs = _job_runs(config, slug, [_DONE])
 
-    assert specs[0].prompt == marker_mod.prepend_marker(_root_uuid(paths), 1, "step 1")
+    assert specs[0].prompt == marker_mod.append_marker(_root_uuid(paths), 1, "step 1")
 
 
 def test_a_crashed_first_turn_still_gets_the_block_on_the_retry(config):
@@ -3576,7 +3600,7 @@ def test_a_second_cwds_first_prompt_gets_no_block(config):
     pkg_uuid = _root_uuid(paths, "pkg")
     assert pkg_uuid != _root_uuid(paths)
     # A new session, so its first turn is marked, but the lane's first turn is past.
-    assert specs[1].prompt == marker_mod.prepend_marker(pkg_uuid, 1, "in pkg")
+    assert specs[1].prompt == marker_mod.append_marker(pkg_uuid, 1, "in pkg")
 
 
 def test_a_later_reset_gets_no_block(config):
@@ -3589,7 +3613,7 @@ def test_a_later_reset_gets_no_block(config):
 
     assert JOB_NOTE in specs[0].prompt
     # Generation 2 is marked and fresh, but it is not the lane's first turn.
-    assert specs[1].prompt == marker_mod.prepend_marker(_root_uuid(paths), 2, "step 2")
+    assert specs[1].prompt == marker_mod.append_marker(_root_uuid(paths), 2, "step 2")
 
 
 def test_a_queued_reset_on_the_first_turn_still_gets_the_block(config):
@@ -3599,7 +3623,7 @@ def test_a_queued_reset_on_the_first_turn_still_gets_the_block(config):
 
     specs = _job_runs(config, slug, [plan, _DONE], first_prompt=None)
 
-    assert specs[0].prompt == marker_mod.prepend_marker(
+    assert specs[0].prompt == marker_mod.append_marker(
         _root_uuid(paths), 1, f"go\n\n{JOB_NOTE}\n\nJob script state:\n---\nstate\n\n---"
     )
 
