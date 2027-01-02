@@ -1617,3 +1617,76 @@ def test_a_debug_daemon_spawns_its_runner_with_debug(
         daemon.stop()
 
     assert spawns[0][0] == daemon_mod.cli_argv("-C", str(workspace), "--debug", "run-job", "report")
+
+
+# --- targeted scans: _watch_paths and _newest_mtime (2-plan §2 Req 3) --------
+
+
+def test_watch_paths_matches_goal_md_exactly_one_level_deep(workspace: Path):
+    tasks = workspace / ".backseat" / "tasks"
+    jobs = workspace / ".backseat" / "jobs"
+    tasks.mkdir(parents=True, exist_ok=True)
+    jobs.mkdir(parents=True)
+    (tasks / "a" / "nested").mkdir(parents=True)
+    (tasks / "a" / "goal.md").write_text("goal\n", encoding="utf-8")
+    (tasks / "a" / "nested" / "goal.md").write_text("goal\n", encoding="utf-8")
+    (jobs / "b").mkdir(parents=True)
+    (jobs / "b" / "job.toml").write_text('schedule = "hourly"\n', encoding="utf-8")
+
+    paths = daemon_mod._watch_paths(workspace)
+
+    # The two directories plus each target one level down; a goal.md nested
+    # deeper than that is not matched (the scan is shallow, not recursive).
+    assert paths == [tasks, jobs, tasks / "a" / "goal.md", jobs / "b" / "job.toml"]
+
+
+def test_newest_mtime_ignores_docs_but_sees_lane_files_and_logs(workspace: Path):
+    tasks = workspace / ".backseat" / "tasks"
+    old = time.time() - 1800
+    transcript_at = time.time() - 1200
+    logs_at = time.time() - 600
+    freshest_docs = time.time()
+    lane = _lane(tasks, "a", state=None, mtime=old)
+    docs = lane / "docs"
+    docs.mkdir()
+    (docs / "runaway.md").write_text("x", encoding="utf-8")
+    os.utime(docs / "runaway.md", (freshest_docs, freshest_docs))
+    (lane / "transcript.md").write_text("x", encoding="utf-8")
+    os.utime(lane / "transcript.md", (transcript_at, transcript_at))
+    logs = lane / "logs"
+    logs.mkdir()
+    (logs / "1-operator.log").write_text("x", encoding="utf-8")
+    os.utime(logs / "1-operator.log", (logs_at, logs_at))
+
+    # Each source is checked on its own: with logs/ present the logs file's
+    # mtime wins over the older lane-level file, and the runaway docs/ mtime
+    # is never walked into.
+    assert daemon_mod._newest_mtime(tasks) == logs_at
+    (logs / "1-operator.log").unlink()
+    logs.rmdir()
+    # With logs/ gone the lane-level file is still detected, docs/ still not.
+    assert daemon_mod._newest_mtime(tasks) == transcript_at
+
+
+def test_newest_mtime_missing_root_is_none(tmp_path: Path):
+    assert daemon_mod._newest_mtime(tmp_path / "nope") is None
+
+
+def test_newest_mtime_survives_a_lane_vanishing_mid_scan(workspace: Path, monkeypatch):
+    tasks = workspace / ".backseat" / "tasks"
+    old = time.time() - 1200
+    fresh = time.time() - 600
+    _lane(tasks, "a", state=None, mtime=old)
+    _lane(tasks, "b", state=None, mtime=fresh)
+
+    real_iterdir = Path.iterdir
+
+    def flaky(self):
+        if self.name == "a" and self.parent == tasks:
+            raise OSError("lane vanished mid-scan")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", flaky)
+
+    # The vanished lane costs its files; the scan still sees the other lane.
+    assert daemon_mod._newest_mtime(tasks) == fresh

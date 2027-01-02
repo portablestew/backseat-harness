@@ -52,7 +52,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from backseat_harness import storage
-from backseat_harness.config import TaskPaths, _tomllib
+from backseat_harness.config import TaskPaths, _tomllib, child_files
 from backseat_harness.models import TaskStatus
 
 #: Completed destinations kept per job before the oldest are deleted (goal:71).
@@ -261,13 +261,11 @@ def load_jobs(workspace: Path | str) -> dict[str, Job]:
     jobs, or the daemon its pump.
     """
     root = Path(workspace) / ".backseat" / "jobs"
-    if not root.is_dir():
-        return {}
     found: dict[str, Job] = {}
-    for job_dir in sorted(path for path in root.iterdir() if path.is_dir()):
-        job = load_job(workspace, job_dir.name)
+    for spec in child_files(root, "job.toml"):
+        job = load_job(workspace, spec.parent.name)
         if job is not None:
-            found[job_dir.name] = job
+            found[spec.parent.name] = job
     return found
 
 

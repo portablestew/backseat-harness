@@ -8,6 +8,7 @@ from backseat_harness.config import (
     DEFAULT_TURN_TIMEOUT_S,
     Config,
     _apply_overrides,
+    child_files,
     load_config,
 )
 
@@ -610,3 +611,38 @@ def test_ask_profile_is_the_operator_shape_with_verify_cleared(tmp_path, fake_ho
     )
     # The advisor is advisory: it never runs the workspace's validation.
     assert profile.verify_commands == []
+
+
+# --- shared 2-level child-file scan (jobs + daemon watch; 2-plan §1 Req 3) ---
+
+
+def test_child_files_lists_existing_targets_sorted(tmp_path):
+    root = tmp_path / "jobs"
+    (root / "b-job").mkdir(parents=True)
+    (root / "a-job").mkdir(parents=True)
+    (root / "a-job" / "job.toml").write_text("x", encoding="utf-8")
+    (root / "b-job" / "job.toml").write_text("x", encoding="utf-8")
+    (root / "childless").mkdir(parents=True)  # no job.toml: not a target
+    (root / "loose.txt").write_text("x", encoding="utf-8")  # not a directory
+
+    found = child_files(root, "job.toml")
+
+    assert found == [root / "a-job" / "job.toml", root / "b-job" / "job.toml"]
+
+
+def test_child_files_missing_root_is_empty(tmp_path):
+    assert child_files(tmp_path / "nope", "goal.md") == []
+
+
+def test_child_files_unreadable_root_is_empty(tmp_path, monkeypatch):
+    from pathlib import Path as PathCls
+
+    root = tmp_path / "tasks"
+    root.mkdir()
+
+    def boom(self):
+        raise OSError("root vanished")
+
+    monkeypatch.setattr(PathCls, "iterdir", boom)
+
+    assert child_files(root, "goal.md") == []

@@ -717,3 +717,17 @@ def test_the_pump_never_fires_an_invalid_job_past_its_would_be_time(
     (lane,) = tasks.glob("job-*")  # one lane, and it is the control job's
     assert lane.name.startswith("job-fine-")
     assert not (workspace / ".backseat" / "job-runs").exists()
+
+
+def test_load_jobs_unreadable_jobs_dir_is_empty(workspace: Path, monkeypatch):
+    """An unreadable ``.backseat/jobs`` counts as no jobs: the daemon's
+    check-in cannot die on it (2-plan §1 Req 3, best-effort like the watch)."""
+    root = workspace / ".backseat" / "jobs"
+    root.mkdir(parents=True)
+
+    def boom(self):
+        raise OSError("jobs dir unreadable")
+
+    monkeypatch.setattr(Path, "iterdir", boom)
+
+    assert jobs.load_jobs(workspace) == {}

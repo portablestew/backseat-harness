@@ -3,6 +3,7 @@ import pytest
 from backseat_harness.checklist import Checklist
 from backseat_harness.models import Next, TurnOutcome, VerdictKind
 from backseat_harness.operator import (
+    DocEntry,
     ReviewInputs,
     SessionView,
     build_prompt,
@@ -499,8 +500,42 @@ def test_prompt_lists_handoff_docs():
     empty = build_prompt(ReviewInputs(**base))
     assert "`.backseat/tasks/t/docs`" in empty
     assert "(none yet)" in empty
-    listed = build_prompt(ReviewInputs(**base, docs=[".backseat/tasks/t/docs/1-research.md"]))
+    listed = build_prompt(
+        ReviewInputs(**base, docs=[DocEntry(".backseat/tasks/t/docs/1-research.md")])
+    )
     assert "- `.backseat/tasks/t/docs/1-research.md`" in listed
+
+
+def test_doc_entry_renders_files_and_collapsed_dirs():
+    assert DocEntry(".backseat/tasks/t/docs/1-research.md").render() == (
+        "- `.backseat/tasks/t/docs/1-research.md`"
+    )
+    assert DocEntry(".backseat/tasks/t/docs", 12).render() == (
+        "- `.backseat/tasks/t/docs/` [12 children]"
+    )
+    # A collapsed directory always reports its count, even one.
+    assert DocEntry(".backseat/tasks/t/docs/notes", 1).render() == (
+        "- `.backseat/tasks/t/docs/notes/` [1 children]"
+    )
+
+
+def test_prompt_renders_doc_listing_lines():
+    """Each entry is its own line, files bare and collapsed dirs counted."""
+    base = dict(
+        goal_prompt="goal", checklist=Checklist(), managed_fork="", outcome=None,
+        iteration=0, task_dir=".backseat/tasks/t",
+    )
+    prompt = build_prompt(
+        ReviewInputs(
+            **base,
+            docs=[
+                DocEntry(".backseat/tasks/t/docs/1-research.md"),
+                DocEntry(".backseat/tasks/t/docs/notes", 3),
+            ],
+        )
+    )
+    assert "- `.backseat/tasks/t/docs/1-research.md`" in prompt
+    assert "- `.backseat/tasks/t/docs/notes/` [3 children]" in prompt
 
 
 def test_checklist_fields_are_clipped_with_a_marker():

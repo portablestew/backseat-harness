@@ -3096,3 +3096,48 @@ def test_run_job_takes_exactly_one_slug(tmp_path, capsys):
 
     assert exc.value.code == 2
     assert "slug" in capsys.readouterr().err
+
+
+# --- Up-front 1 MB operator prompt cap: run, status, daemon (2-plan §2) ------
+
+
+def test_run_blocked_by_an_oversized_prompt_exits_0_and_surfaces_the_reason(
+    tmp_path, monkeypatch, capsys, stub_history
+):
+    from conftest import FakeProvider
+
+    import backseat_harness.cli as cli
+    from backseat_harness import daemon, storage
+    from backseat_harness.models import TaskStatus
+
+    main(["-C", str(tmp_path), "init", "t", "G" * 1_100_000])
+    paths = load_config(tmp_path).task_paths("t")
+    storage.save_run_request(paths, "carry the brief", 1.0)
+    monkeypatch.setattr(cli, "get_provider", lambda name: FakeProvider())
+    monkeypatch.setattr(
+        cli,
+        "_make_operator_invoker",
+        lambda c, s: lambda p: pytest.fail(
+            "the operator must not run for an oversized prompt"
+        ),
+    )
+
+    rc = main(["-C", str(tmp_path), "run", "t"])
+
+    out, err = capsys.readouterr()
+    assert rc == 0  # blocked convention: run exits 0
+    assert "Traceback" not in out + err
+    assert not paths.run_request.exists()  # cleared for a blocked exit
+    state = storage.load_state(paths, "t")
+    assert state.status is TaskStatus.BLOCKED
+    assert "exceeds 1000000 byte cap" in state.reason
+    assert "largest: goal" in state.reason
+    # The daemon stops picking the lane up: a blocked lane is never stamped.
+    assert daemon._lane_stamp(paths.root) is None
+
+    # The reason surfaces in `status` output.
+    rc = main(["-C", str(tmp_path), "status", "t"])
+    status_out = capsys.readouterr().out
+    assert rc == 0
+    assert "blocked" in status_out
+    assert "exceeds 1000000 byte cap" in status_out

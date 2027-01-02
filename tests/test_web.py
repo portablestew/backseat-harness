@@ -1556,6 +1556,24 @@ def test_task_page_matches_the_polish_brief(workspace: Path):
     assert "/chat/" not in html
 
 
+def test_task_page_shows_the_prompt_cap_block_reason(workspace: Path):
+    """The blocked reason surfaces on the web task page (goal.md:28)."""
+    ws_id = _register_workspace(workspace)
+    reason = (
+        "operator prompt 1100213 bytes exceeds 1000000 byte cap "
+        "(largest: goal 1100000 bytes, persona 211 bytes, checklist 0 bytes)"
+    )
+    _write_lane(workspace, "capped-lane", updated_at=1_700_000_000.0,
+                status="blocked", reason=reason)
+
+    with _client() as client:
+        resp = client.get(f"/ws/{ws_id}/tasks/capped-lane")
+
+    assert resp.status_code == 200
+    assert reason in resp.text
+    assert '<span class="badge" data-status="blocked">' in resp.text
+
+
 def test_task_page_renders_owner_remarks(workspace: Path):
     """steer's append-only channel is visible on the page, under its own
     heading, distinct from the checklist's own remarks."""

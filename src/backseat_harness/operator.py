@@ -40,6 +40,23 @@ def load_persona(name: str = "operator_persona.md") -> str:
 
 
 @dataclass(frozen=True)
+class DocEntry:
+    """One line of the handoff-docs listing in the operator prompt.
+
+    A listed file renders ``- `<path>` ``; a collapsed directory renders
+    ``- `<path>/` [N children]`` with a non-recursive direct child count.
+    """
+
+    path: str                    # workspace-relative, no trailing slash
+    children: int | None = None  # None = expanded file; N = collapsed dir
+
+    def render(self) -> str:
+        if self.children is None:
+            return f"- `{self.path}`"
+        return f"- `{self.path}/` [{self.children} children]"
+
+
+@dataclass(frozen=True)
 class ReviewInputs:
     goal_prompt: str
     checklist: Checklist
@@ -59,8 +76,9 @@ class ReviewInputs:
     #: active-step disagreement, unusable ``[models].default``), surfaced
     #: verbatim so the operator can correct the step. None on a clean turn.
     slot_warning: str | None = None
-    #: Workspace-relative paths of the handoff docs present right now.
-    docs: list[str] = field(default_factory=list)
+    #: The handoff-docs listing present right now: one entry per listed file and
+    #: per collapsed directory, workspace-relative, in the prompt's render order.
+    docs: list[DocEntry] = field(default_factory=list)
     #: Workspace-relative path to the full session transcript capture, or None
     #: (nothing captured yet -- a fresh task, so no session has ever run -- or
     #: capture unavailable). The untruncated record of the managed session so
@@ -222,7 +240,7 @@ def build_prompt(inputs: ReviewInputs) -> str:
     models = _model_slots_section(inputs)
     task_dir = inputs.task_dir or "(unknown)"
     if inputs.docs:
-        docs = "\n".join(f"- `{d}`" for d in inputs.docs)
+        docs = "\n".join(e.render() for e in inputs.docs)
     else:
         docs = "(none yet)"
     if inputs.transcript_file:

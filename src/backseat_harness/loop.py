@@ -226,6 +226,57 @@ def _switch_decision(binding: Binding, config: Config) -> SwitchDecision:
 _GUARD_LABEL = "a write to harness-owned files"
 _GUARD_COMPLAINT = "Harness-owned files cannot be modified. Use checklist_update instead."
 
+# Bounds on the handoff-docs listing inlined into every operator prompt. Best
+# guesses at what stays readable, not hard technical limits; small bounded
+# overshoots past the byte cap are fine, the spirit is "do not blow the prompt
+# up". The entry cap counts files and collapsed directories together.
+_DOC_ENTRY_CAP = 1_000
+_DOC_LIST_BYTES_CAP = 100_000
+
+# The composed operator prompt (persona + body, UTF-8 bytes) is rejected
+# up-front past this, in both plan and review phases: fail fast instead of
+# sending an oversized prompt to a provider that would answer "prompt too long".
+_OPERATOR_PROMPT_BYTES_CAP = 1_000_000
+
+
+class _OperatorPromptTooLarge(Exception):
+    """Raised before an operator call whose composed prompt exceeds the cap."""
+
+
+def _prompt_sections(inputs: op.ReviewInputs, persona: str) -> dict[str, int]:
+    """Byte sizes of the prompt's top-level sections, for the block reason."""
+    return {
+        "persona": len(persona.encode("utf-8")),
+        "goal": len(inputs.goal_prompt.encode("utf-8")),
+        "docs": sum(len(e.render().encode("utf-8")) for e in inputs.docs),
+        "managed_fork": len(inputs.managed_fork.encode("utf-8")),
+        "owner_brief": len(
+            ((inputs.pending_question or "") + (inputs.owner_brief or "")).encode("utf-8")
+        ),
+        # Older remarks ride the prompt only as a pointer to the file, so the
+        # section is measured over the inlined recent slice, as rendered.
+        "owner_remarks": sum(
+            len(r.encode("utf-8")) for r in inputs.owner_remarks[-op.OWNER_REMARKS_RECENT:]
+        ),
+        "checklist": len(
+            op.render_checklist(inputs.checklist, inputs.task_dir).encode("utf-8")
+        ),
+    }
+
+
+def _prompt_too_large_reason(size: int, sections: dict[str, int]) -> str:
+    """The blocked reason: actual size, the cap, and the largest sections."""
+    top = sorted(
+        ((name, n) for name, n in sections.items() if n > 0),
+        key=lambda kv: kv[1],
+        reverse=True,
+    )[:3]
+    detail = ", ".join(f"{name} {n} bytes" for name, n in top)
+    return (
+        f"operator prompt {size} bytes exceeds {_OPERATOR_PROMPT_BYTES_CAP} byte cap "
+        f"(largest: {detail})"
+    )
+
 
 def _guarded_files(paths: TaskPaths) -> tuple[Path, ...]:
     return (paths.checklist, paths.state, paths.binding)
@@ -304,6 +355,9 @@ def run_task(
     goal = storage.read_goal(paths)
     task_dir = paths.root.relative_to(config.workspace_root).as_posix()
     paths.docs.mkdir(parents=True, exist_ok=True)
+    # The composed-prompt cap (goal:23-29) measures the persona with the body:
+    # the same default persona the CLI invoker prepends, loaded once per run.
+    persona = op.load_persona()
     # The managed turn's flags are composed per spawn below (docs 2-plan §3):
     # extra_args and the agent flag are fixed, but --model is resolved from the active
     # step's slot on every turn, so nothing --model-related is baked in here.
@@ -427,6 +481,16 @@ def run_task(
                 prompt += "\n\n" + " ".join(text for _, text in complaints) + (
                     " Re-send the complete JSON response."
                     " Output the JSON object only, no prose."
+                )
+            # Up-front cap (goal:23-29): the composed prompt the invoker will
+            # actually see. Fail fast here, before the call log is created and
+            # the operator is invoked -- no spawn, no retry, no ledger entry;
+            # run_task turns the exception into a blocked lane.
+            composed = f"{persona}\n\n{prompt}"
+            size = len(composed.encode("utf-8"))
+            if size > _OPERATOR_PROMPT_BYTES_CAP:
+                raise _OperatorPromptTooLarge(
+                    _prompt_too_large_reason(size, _prompt_sections(inputs, persona))
                 )
             # One log per attempt, named before the call so a hung operator is
             # tailable, and redacted after it so the verdict is parsed from the
@@ -594,7 +658,10 @@ def run_task(
         _plan_model, _plan_slot_source, plan_warning = _resolve_turn_model(
             starting_checklist(), config
         )
-        verdict = call_operator(None, prior, slot_warning=plan_warning)
+        try:
+            verdict = call_operator(None, prior, slot_warning=plan_warning)
+        except _OperatorPromptTooLarge as exc:
+            return _finish(paths, state, TaskStatus.BLOCKED, last_verdict, str(exc))
         with progress.step("persist plan verdict"):
             # An accepted verdict merges onto what the operator was shown, the
             # template included. A plan call that ran out of attempts is the
@@ -885,7 +952,10 @@ def run_task(
             review_warning = (
                 f"{slot_residue}; {slot_warning}" if slot_warning else slot_residue
             )
-        verdict = call_operator(outcome, transcript_file, slot_warning=review_warning)
+        try:
+            verdict = call_operator(outcome, transcript_file, slot_warning=review_warning)
+        except _OperatorPromptTooLarge as exc:
+            return _finish(paths, state, TaskStatus.BLOCKED, last_verdict, str(exc))
         with progress.step("persist review verdict"):
             # This turn's composed flags, not a fresh resolution: _persist
             # merges the verdict's checklist update first, and re-resolving
@@ -1161,15 +1231,74 @@ def _strip_invalid_model_slots(
     return verdict, removed
 
 
-def _list_docs(paths: TaskPaths, workspace_root) -> list[str]:
-    """Workspace-relative paths of every file under the task's docs dir, sorted."""
+def _doc_stamp(path: Path) -> float:
+    """A child's mtime for the docs/ listing sort.
+
+    A child that cannot be stat'd (a vanished or unreadable entry) stamps as
+    0.0, so it sorts oldest and the ``is_file``/``is_dir`` filter below drops
+    it, the way the old ``rglob`` walk did, instead of crashing the listing.
+    """
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _list_docs(paths: TaskPaths, workspace_root) -> list[op.DocEntry]:
+    """A bounded, fully covering listing of the task's docs dir.
+
+    Breadth-first, children sorted by mtime at each level. A directory that cannot be
+    listed in full within the remaining entry or byte budget collapses into one
+    entry naming its non-recursive direct child count, and traversal moves on to
+    the smaller siblings behind it. Every file is therefore covered either by
+    its own entry or by a collapsed ancestor; nothing is silently dropped. A
+    directory (or child) that vanishes or cannot be read mid-walk costs its
+    listing, not the walk, like the daemon's scans. Only the listing is built —
+    docs/ itself is never touched.
+    """
     if not paths.docs.is_dir():
         return []
-    return sorted(
-        p.relative_to(workspace_root).as_posix()
-        for p in paths.docs.rglob("*")
-        if p.is_file()
-    )
+
+    def rendered(path: str, children: int | None) -> tuple[op.DocEntry, int]:
+        entry = op.DocEntry(path, children)
+        return entry, len(entry.render().encode("utf-8"))
+
+    entries: list[op.DocEntry] = []
+    size = 0
+    queue = [paths.docs]
+    while queue:
+        d = queue.pop(0)
+        try:
+            children = sorted(d.iterdir(), key=_doc_stamp)
+        except OSError:
+            continue
+        files = [p for p in children if p.is_file()]
+        subdirs = [p for p in children if p.is_dir()]
+        child_count = len(files) + len(subdirs)
+        files_bytes = sum(
+            rendered(p.relative_to(workspace_root).as_posix(), None)[1] for p in files
+        )
+        # `len(entries) + len(queue)` is the recorded/queued list: entries emitted
+        # so far plus directories still waiting to each become >= 1 entry. An
+        # empty directory falls out naturally (no children, nothing to cover).
+        if child_count and (
+            len(entries) + len(queue) + child_count > _DOC_ENTRY_CAP
+            or files_bytes > _DOC_LIST_BYTES_CAP - size
+        ):
+            entry, entry_bytes = rendered(
+                d.relative_to(workspace_root).as_posix(), child_count
+            )
+            entries.append(entry)
+            size += entry_bytes
+            continue
+        for f in files:
+            entry, entry_bytes = rendered(
+                f.relative_to(workspace_root).as_posix(), None
+            )
+            entries.append(entry)
+            size += entry_bytes
+        queue.extend(subdirs)
+    return entries
 
 
 def _capture_transcript(

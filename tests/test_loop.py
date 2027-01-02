@@ -1,6 +1,8 @@
 """End-to-end loop with fake managed + operator agents (no live CLI)."""
 
 import json
+import os
+from pathlib import Path
 
 import pytest
 from conftest import FakeProvider
@@ -9,9 +11,15 @@ from backseat_harness import checklist as checklist_mod
 from backseat_harness import jobs as jobs_mod
 from backseat_harness import logs as logs_mod
 from backseat_harness import marker as marker_mod
+from backseat_harness import operator as op
 from backseat_harness import spawn, storage
 from backseat_harness.history import SessionInfo
-from backseat_harness.loop import OperatorReply, run_task
+from backseat_harness.loop import (
+    _OPERATOR_PROMPT_BYTES_CAP,
+    OperatorReply,
+    _list_docs,
+    run_task,
+)
 from backseat_harness.models import (
     Binding,
     Generation,
@@ -3654,3 +3662,484 @@ def test_invalid_utf8_is_dropped_not_replaced(config):
     assert "\ufffd" not in embedded
     assert "ok" in embedded
     assert len(embedded.encode("utf-8")) <= len(content)
+
+
+# --- Bounded docs/ listing (_list_docs) -----------------------------------
+
+
+def _assert_full_coverage(config, paths, entries):
+    """Every file under docs/ is covered exactly once: by its own direct
+    entry or by exactly one collapsed ancestor."""
+    files = {
+        p.relative_to(config.workspace_root).as_posix()
+        for p in paths.docs.rglob("*")
+        if p.is_file()
+    }
+    counts = dict.fromkeys(files, 0)
+    for e in entries:
+        if e.children is None:
+            assert e.path in counts, f"listed file not on disk: {e.path}"
+            counts[e.path] += 1
+        else:
+            prefix = e.path + "/"
+            for f in files:
+                if f.startswith(prefix):
+                    counts[f] += 1
+    uncovered = sorted(f for f, n in counts.items() if n == 0)
+    over = sorted(f for f, n in counts.items() if n > 1)
+    assert not uncovered, f"{len(uncovered)} uncovered files, e.g. {uncovered[:3]}"
+    assert not over, f"{len(over)} files covered more than once, e.g. {over[:3]}"
+
+
+def test_list_docs_lists_files_in_mtime_order(config, task):
+    slug, paths = task
+    paths.docs.mkdir(parents=True)
+    (paths.docs / "b-old.md").write_text("x", encoding="utf-8")
+    (paths.docs / "a-new.md").write_text("x", encoding="utf-8")
+    os.utime(paths.docs / "b-old.md", (1_000_000, 1_000_000))
+    os.utime(paths.docs / "a-new.md", (2_000_000, 2_000_000))
+
+    result = _list_docs(paths, config.workspace_root)
+
+    assert [(e.path, e.children) for e in result] == [
+        (".backseat/tasks/demo/docs/b-old.md", None),
+        (".backseat/tasks/demo/docs/a-new.md", None),
+    ]
+
+
+def test_list_docs_empty_and_missing_docs_are_empty(config, task):
+    slug, paths = task
+    assert _list_docs(paths, config.workspace_root) == []
+    paths.docs.mkdir(parents=True)
+    assert _list_docs(paths, config.workspace_root) == []
+
+
+def test_list_docs_empty_subdirectory_emits_nothing(config, task):
+    slug, paths = task
+    paths.docs.mkdir(parents=True)
+    (paths.docs / "empty").mkdir()
+    (paths.docs / "a.md").write_text("x", encoding="utf-8")
+
+    result = _list_docs(paths, config.workspace_root)
+
+    assert [(e.path, e.children) for e in result] == [
+        (".backseat/tasks/demo/docs/a.md", None)
+    ]
+    assert "[0 children]" not in " ".join(e.render() for e in result)
+
+
+def test_list_docs_collapses_root_over_the_entry_cap(config, task):
+    """>1,000 flat files directly in docs/: one collapsed root entry."""
+    slug, paths = task
+    paths.docs.mkdir(parents=True)
+    for i in range(1_005):
+        (paths.docs / f"f{i:04}.md").write_text("x", encoding="utf-8")
+    # An empty sibling behind the already-exhausted budget: it adds to the
+    # collapsed count but never becomes a [0 children] entry of its own.
+    (paths.docs / "empty-sibling").mkdir()
+
+    result = _list_docs(paths, config.workspace_root)
+
+    assert len(result) == 1
+    (entry,) = result
+    assert entry.path == ".backseat/tasks/demo/docs"
+    assert entry.children == 1_006
+    assert entry.render() == "- `.backseat/tasks/demo/docs/` [1006 children]"
+    assert "[0 children]" not in entry.render()
+
+
+def test_list_docs_nested_wide_tree_stays_under_the_cap_and_fully_covers(
+    config, task
+):
+    """50 dirs x 100 files: the queued-list bound holds and nothing is dropped."""
+    slug, paths = task
+    for d in range(50):
+        sub = paths.docs / f"d{d:02}"
+        sub.mkdir(parents=True)
+        for f in range(100):
+            (sub / f"f{f:03}.md").write_text("x", encoding="utf-8")
+
+    result = _list_docs(paths, config.workspace_root)
+
+    assert len(result) <= 1_000
+    _assert_full_coverage(config, paths, result)
+
+
+def test_list_docs_sibling_overflow_entry_cap(config, task):
+    """100 sibling dirs x 15 files: 996 entries, every file covered exactly
+    once (entry-cap-driven: short paths keep the bytes well under 100 KB)."""
+    slug, paths = task
+    for d in range(100):
+        sub = paths.docs / f"d{d:03}"
+        sub.mkdir(parents=True)
+        for f in range(15):
+            (sub / f"f{f:02}.md").write_text("x", encoding="utf-8")
+
+    result = _list_docs(paths, config.workspace_root)
+
+    assert len(result) == 996
+    _assert_full_coverage(config, paths, result)
+
+
+def test_list_docs_sibling_overflow_byte_cap(config, task):
+    """Long paths push the first sibling's bullets past 100 KB: later
+    siblings collapse, but coverage stays 100%, the entry cap holds, and the
+    rendered listing stays bounded (well under 1 MB)."""
+    slug, paths = task
+    long_dir = "y" * 50
+    for d in range(3):
+        sub = paths.docs / f"{d}-{long_dir}"
+        sub.mkdir(parents=True)
+        suffix = "z" * 90
+        for f in range(300):
+            (sub / f"{f:03}-{suffix}.md").write_text("x", encoding="utf-8")
+
+    result = _list_docs(paths, config.workspace_root)
+
+    assert len(result) == 302
+    assert all(e.children is None for e in result[:300])
+    assert [(e.path, e.children) for e in result[300:]] == [
+        (f".backseat/tasks/demo/docs/{d}-{long_dir}", 300) for d in (1, 2)
+    ]
+    _assert_full_coverage(config, paths, result)
+    assert sum(len(e.render()) for e in result) < 1_000_000
+
+
+def test_list_docs_large_sibling_collapse_does_not_stop_smaller_siblings(
+    config, task
+):
+    """A big sibling collapses past the byte budget; the smaller sibling
+    behind it is still listed, proving traversal continues past a collapse."""
+    slug, paths = task
+    big = paths.docs / "a-large"
+    big.mkdir(parents=True)
+    long_name = "z" * 90
+    for i in range(800):
+        (big / f"{i:03}-{long_name}.md").write_text("x", encoding="utf-8")
+    small = paths.docs / "b-small"
+    small.mkdir(parents=True)
+    (small / "one.md").write_text("x", encoding="utf-8")
+    (small / "two.md").write_text("x", encoding="utf-8")
+    os.utime(big, (1_000_000, 1_000_000))
+    os.utime(small, (2_000_000, 2_000_000))
+
+    result = _list_docs(paths, config.workspace_root)
+
+    assert [(e.path, e.children) for e in result] == [
+        (".backseat/tasks/demo/docs/a-large", 800),
+        (".backseat/tasks/demo/docs/b-small/one.md", None),
+        (".backseat/tasks/demo/docs/b-small/two.md", None),
+    ]
+    _assert_full_coverage(config, paths, result)
+
+
+def test_list_docs_processes_sibling_dirs_in_mtime_order(config, task):
+    slug, paths = task
+    old_dir = paths.docs / "a-old"
+    new_dir = paths.docs / "z-new"
+    old_dir.mkdir(parents=True)
+    new_dir.mkdir(parents=True)
+    (old_dir / "f.md").write_text("x", encoding="utf-8")
+    (new_dir / "f.md").write_text("x", encoding="utf-8")
+    os.utime(old_dir, (1_000_000, 1_000_000))
+    os.utime(new_dir, (2_000_000, 2_000_000))
+
+    result = _list_docs(paths, config.workspace_root)
+
+    assert [e.path for e in result] == [
+        ".backseat/tasks/demo/docs/a-old/f.md",
+        ".backseat/tasks/demo/docs/z-new/f.md",
+    ]
+
+
+def test_run_task_lists_a_pre_seeded_doc_without_touching_it(config, task):
+    """N5: the listing is read-only -- a seeded doc reaches the prompt and
+    survives the run byte-identical, never modified or deleted."""
+    slug, paths = task
+    paths.docs.mkdir(parents=True)
+    seeded = paths.docs / "1-research.md"
+    before = b"findings\n" * 500
+    seeded.write_bytes(before)
+
+    prompts: list[str] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        return '{"verdict":"done"}'
+
+    run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, operator_invoker,
+        first_prompt="go",
+    )
+
+    assert seeded.read_bytes() == before
+    assert "- `.backseat/tasks/demo/docs/1-research.md`" in prompts[-1]
+
+
+def test_run_task_renders_none_yet_for_an_empty_docs_dir(config, task):
+    slug, paths = task
+    prompts: list[str] = []
+
+    def operator_invoker(prompt: str) -> str:
+        prompts.append(prompt)
+        return '{"verdict":"done"}'
+
+    run_task(
+        slug, config, FakeProvider(), _managed_runner_ok, operator_invoker,
+        first_prompt="go",
+    )
+
+    assert paths.docs.is_dir()
+    assert "(none yet)" in prompts[-1]
+
+
+def test_list_docs_deep_three_level_tree_stays_under_the_cap_and_fully_covers(
+    config, task
+):
+    """root -> 50 dirs -> 100 subdirs each -> 2 files each: the queued-list
+    bound holds at 1,000 entries (41 + 118 + 841, per the 2-plan trace) and
+    every one of the 10,000 files is still covered exactly once."""
+    slug, paths = task
+    for d in range(50):
+        sub = paths.docs / f"d{d:02}"
+        sub.mkdir(parents=True)
+        for s in range(100):
+            deep = sub / f"s{s:03}"
+            deep.mkdir()
+            for f in range(2):
+                (deep / f"f{f}.md").write_text("x", encoding="utf-8")
+
+    result = _list_docs(paths, config.workspace_root)
+
+    assert len(result) == 1_000
+    _assert_full_coverage(config, paths, result)
+
+
+def test_list_docs_empty_sibling_after_byte_exhaustion_emits_nothing(config, task):
+    """A byte-budget spent on a large sibling does not make a trailing empty
+    sibling a [0 children] entry: it still contributes nothing at all."""
+    slug, paths = task
+    long_dir = "y" * 50
+    paths.docs.mkdir(parents=True)
+    big = paths.docs / f"0-{long_dir}"
+    big.mkdir()
+    for f in range(300):
+        (big / f"{f:03}-{'z' * 90}.md").write_text("x", encoding="utf-8")
+    # The second large sibling pushes the rendered total past 100 KB and
+    # collapses, spending the budget on a coverage-floor entry; the empty
+    # sibling behind it must still emit nothing.
+    second = paths.docs / f"1-{long_dir}"
+    second.mkdir()
+    for f in range(300):
+        (second / f"{f:03}-{'z' * 90}.md").write_text("x", encoding="utf-8")
+    (paths.docs / "2-empty-sibling").mkdir()
+
+    result = _list_docs(paths, config.workspace_root)
+
+    assert all("[0 children]" not in e.render() for e in result)
+    assert not any(e.path.endswith("2-empty-sibling") for e in result)
+    _assert_full_coverage(config, paths, result)
+
+
+def test_build_prompt_renders_a_single_collapsed_root_for_1000_flat_docs(config, task):
+    """>1,000 flat files directly in docs/: through the real render seam the
+    prompt shows one collapsed root line and nothing underneath it."""
+    slug, paths = task
+    paths.docs.mkdir(parents=True)
+    for i in range(1_005):
+        (paths.docs / f"f{i:04}.md").write_text("x", encoding="utf-8")
+
+    docs = _list_docs(paths, config.workspace_root)
+    prompt = op.build_prompt(
+        op.ReviewInputs(
+            goal_prompt="Goal", checklist=checklist_mod.Checklist(), managed_fork="",
+            outcome=None, iteration=0, task_dir=".backseat/tasks/demo", docs=docs,
+        )
+    )
+
+    assert prompt.count("- `.backseat/tasks/demo/docs/` [1005 children]") == 1
+    # Nothing underneath: no per-file bullet for anything inside docs/.
+    assert "`.backseat/tasks/demo/docs/f" not in prompt
+
+
+def test_list_docs_tolerates_a_child_vanishing_mid_walk(config, task, monkeypatch):
+    """A docs/ entry that existed when its directory was enumerated but is
+    gone by the mtime sort costs that entry, not the listing (the old rglob
+    walk degraded the same way)."""
+    slug, paths = task
+    paths.docs.mkdir(parents=True)
+    (paths.docs / "1-real.md").write_text("x", encoding="utf-8")
+
+    real_iterdir = Path.iterdir
+
+    def flaky(self):
+        result = real_iterdir(self)
+        if self == paths.docs:
+            # A phantom the sort cannot stat: gone between list and sort.
+            return list(result) + [paths.docs / "phantom.md"]
+        return result
+
+    monkeypatch.setattr(Path, "iterdir", flaky)
+
+    assert [e.path for e in _list_docs(paths, config.workspace_root)] == [
+        ".backseat/tasks/demo/docs/1-real.md"
+    ]
+
+
+def test_list_docs_skips_an_unreadable_subdirectory(config, task, monkeypatch):
+    """A subdirectory that cannot be enumerated costs its subtree, not the
+    walk (the daemon's scans degrade the same way)."""
+    slug, paths = task
+    paths.docs.mkdir(parents=True)
+    (paths.docs / "1-real.md").write_text("x", encoding="utf-8")
+    locked = paths.docs / "locked"
+    locked.mkdir()
+
+    real_iterdir = Path.iterdir
+
+    def flaky(self):
+        if self == locked:
+            raise PermissionError("locked")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", flaky)
+
+    assert [e.path for e in _list_docs(paths, config.workspace_root)] == [
+        ".backseat/tasks/demo/docs/1-real.md"
+    ]
+
+
+# --- Up-front 1 MB cap on the composed operator prompt (2-plan §2, Req 2) ---
+
+
+def _sized_lane(config, slug: str, goal_bytes: int):
+    """A fresh lane shaped like the ``task`` fixture, with a sized goal."""
+    paths = config.task_paths(slug)
+    paths.root.mkdir(parents=True)
+    paths.goal.write_text("Goal\n" + "G" * goal_bytes, encoding="utf-8")
+    paths.checklist.write_text(json.dumps({"steps": {}, "remarks": []}), encoding="utf-8")
+    return paths
+
+
+def test_an_oversized_prompt_blocks_the_plan_phase(config, task):
+    slug, paths = task
+    paths.goal.write_text("G" * 1_100_000, encoding="utf-8")
+    calls: list[str] = []
+
+    def operator_invoker(prompt: str) -> str:
+        calls.append(prompt)
+        return '{"verdict":"done"}'
+
+    result = run_task(slug, config, FakeProvider(), _managed_runner_ok, operator_invoker)
+
+    assert result.status is TaskStatus.BLOCKED
+    reason = result.reason
+    # The reason names the actual composed byte size, the 1 MB cap, and the
+    # largest sections with the goal section first.
+    size = int(reason.removeprefix("operator prompt ").split(" bytes", 1)[0])
+    assert size > 1_100_000
+    assert f"exceeds {_OPERATOR_PROMPT_BYTES_CAP} byte cap" in reason
+    assert "largest: goal" in reason
+    assert calls == []  # zero operator spawns
+    assert not paths.ledger.exists()  # no verdict written to ledger.jsonl
+    # No operator call log either: the check fires before the log is created,
+    # and no managed turn has run, so the logs dir itself never appears.
+    assert not paths.logs.exists()
+    state = storage.load_state(paths, slug)
+    assert state.status is TaskStatus.BLOCKED
+    assert state.reason == reason
+
+
+def test_an_oversized_prompt_blocks_the_review_phase(config, task, _history):
+    slug, paths = task
+    _history["fork"] = "F" * 1_100_000
+    calls: list[str] = []
+    turns: list[SpawnSpec] = []
+
+    def runner(provider, spec):
+        turns.append(spec)
+        return _managed_runner_ok(provider, spec)
+
+    def operator_invoker(prompt: str) -> str:
+        calls.append(prompt)
+        return '{"verdict":"done"}'
+
+    result = run_task(
+        slug, config, FakeProvider(), runner, operator_invoker, first_prompt="go",
+    )
+
+    assert result.status is TaskStatus.BLOCKED
+    reason = result.reason
+    assert "exceeds 1000000 byte cap" in reason
+    assert "largest: managed_fork" in reason
+    assert calls == []  # the review never runs the operator
+    assert len(turns) == 1  # the turn under review; no further managed turn
+    assert not paths.ledger.exists()
+    # The managed turn's own log exists, but no operator call log: the check
+    # fires before logs.call_log creates one.
+    assert list(paths.logs.glob("*.operator.*.log")) == []
+
+
+def test_a_prompt_just_under_the_cap_runs_normally(config, task):
+    # A lane whose body lands just under the cap: composed with the shipped
+    # persona it stays under too, so the run proceeds with no spurious block.
+    persona = len(op.load_persona().encode("utf-8"))
+    filler = _OPERATOR_PROMPT_BYTES_CAP - persona - 5000
+    under_paths = _sized_lane(config, "under", filler)
+    under_calls: list[str] = []
+
+    result = run_task(
+        "under", config, FakeProvider(), _managed_runner_ok,
+        lambda p: under_calls.append(p) or '{"verdict":"done"}',
+    )
+
+    body = len(under_calls[0].encode("utf-8"))
+    assert body + persona + 2 < _OPERATOR_PROMPT_BYTES_CAP  # composed under the cap
+    assert body > _OPERATOR_PROMPT_BYTES_CAP - persona - 10_000  # and close to it
+    assert result.status is TaskStatus.COMPLETE  # the operator was called, no block
+    assert len(list(storage.read_ledger(under_paths))) == 1
+
+
+def test_the_persona_counts_toward_the_prompt_cap(config, task, monkeypatch):
+    # A body under the cap alone, over once a huge persona is prepended: the
+    # composed prompt is what is measured, not the body.
+    filler = _OPERATOR_PROMPT_BYTES_CAP - 100_000
+    big_paths = _sized_lane(config, "big-persona", filler)
+    monkeypatch.setattr(op, "load_persona", lambda name="operator_persona.md": "P" * 200_000)
+    big_calls: list[str] = []
+
+    result = run_task(
+        "big-persona", config, FakeProvider(), _managed_runner_ok,
+        lambda p: big_calls.append(p) or '{"verdict":"done"}',
+    )
+
+    reason = result.reason
+    size = int(reason.removeprefix("operator prompt ").split(" bytes", 1)[0])
+    assert result.status is TaskStatus.BLOCKED
+    assert f"exceeds {_OPERATOR_PROMPT_BYTES_CAP} byte cap" in reason
+    # composed = persona (200,000) + separator (2) + body, so the body the
+    # invoker would have been sent alone was under the cap: the persona tipped it.
+    assert size - 200_002 < _OPERATOR_PROMPT_BYTES_CAP
+    assert "persona 200000 bytes" in reason
+    assert big_calls == []
+    assert not big_paths.ledger.exists()
+
+
+def test_the_cap_counts_utf8_bytes_not_characters(config, task):
+    """600,000 two-byte characters: len(str) is under the cap, the UTF-8 byte
+    size is over it, and the lane still blocks (the measurement is bytes)."""
+    slug, paths = task
+    paths.goal.write_text("é" * 600_000, encoding="utf-8")
+    calls: list[str] = []
+
+    def operator_invoker(prompt: str) -> str:
+        calls.append(prompt)
+        return '{"verdict":"done"}'
+
+    result = run_task(slug, config, FakeProvider(), _managed_runner_ok, operator_invoker)
+
+    assert len(paths.goal.read_text(encoding="utf-8")) < _OPERATOR_PROMPT_BYTES_CAP
+    assert result.status is TaskStatus.BLOCKED
+    assert f"exceeds {_OPERATOR_PROMPT_BYTES_CAP} byte cap" in result.reason
+    assert calls == []
+    assert not paths.ledger.exists()

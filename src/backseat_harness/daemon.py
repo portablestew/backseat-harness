@@ -19,8 +19,9 @@
 * **Check-in** — per workspace, in goal order (goal:32-46): the orphan sweep
   runs first (a dead harness's live provider would otherwise pin the workspace
   busy forever, killing it here since the pre-run sweep is unreachable behind
-  the busy gate), then gather the newest mtime under ``.backseat/tasks/**``
-  (any file, goal:32) and the workspace's task rows; any pid live at its
+  the busy gate), then gather the newest mtime under ``.backseat/tasks/*``
+  (lane-level files and ``logs/``, skipping each lane's ``docs/``, goal:32)
+  and the workspace's task rows; any pid live at its
   recorded start means the workspace is busy — single-threaded for
   auto-scheduled work (goal:34-38) — so register
   idempotent pid watchers (a completion wakes the pump for the next cycle,
@@ -136,34 +137,44 @@ def trigger_job(workspace: str, slug: str) -> str:
 def _newest_mtime(root: Path) -> float | None:
     """Newest file mtime under ``root`` — any file, logs included (goal:32).
 
-    Absent or unreadable paths count as absent: a lane vanishing mid-scan is
-    an edge the daemon absorbs, not one it dies on (2-plan §7).
+    The walk is shallow on purpose: a runaway ``docs/`` tree inside a lane
+    must not cost every check-in an rglob of it (goal:35), so it stats each
+    lane's direct child files plus its flat ``logs/`` and never descends
+    further. Absent or unreadable paths count as absent: a lane vanishing
+    mid-scan costs that lane, not the scan (2-plan §7).
     """
     if not root.is_dir():
         return None
     newest: float | None = None
-    for path in root.rglob("*"):
+
+    def consider(path: Path) -> None:
+        nonlocal newest
         try:
             if not path.is_file():
-                continue
+                return
             stamp = path.stat().st_mtime
         except OSError:
-            continue
+            return
         if newest is None or stamp > newest:
             newest = stamp
-    return newest
 
-
-def _rglob(root: Path, name: str) -> list[Path]:
-    """Every ``name`` under ``root``, or an empty list when the walk dies.
-
-    Best-effort like :func:`_newest_mtime`: a subtree vanishing mid-scan
-    costs that subtree, not the watch (2-plan §7).
-    """
     try:
-        return sorted(root.rglob(name)) if root.is_dir() else []
+        lanes = list(root.iterdir())
     except OSError:
-        return []
+        return None
+    for lane in lanes:
+        if not lane.is_dir():
+            continue
+        try:
+            for path in lane.iterdir():
+                consider(path)
+            logs_dir = lane / "logs"
+            if logs_dir.is_dir():
+                for path in logs_dir.iterdir():
+                    consider(path)
+        except OSError:
+            continue
+    return newest
 
 
 def _watch_paths(workspace: Path) -> list[Path]:
@@ -176,7 +187,12 @@ def _watch_paths(workspace: Path) -> list[Path]:
     """
     tasks = workspace / ".backseat" / "tasks"
     jobs = workspace / ".backseat" / "jobs"
-    return [tasks, jobs, *_rglob(tasks, "goal.md"), *_rglob(jobs, "job.toml")]
+    return [
+        tasks,
+        jobs,
+        *config.child_files(tasks, "goal.md"),
+        *config.child_files(jobs, "job.toml"),
+    ]
 
 
 def _has_goal(goal: Path) -> bool:

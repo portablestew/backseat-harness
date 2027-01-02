@@ -407,6 +407,22 @@ def is_task_lane(task_dir: Path) -> bool:
     return task_dir.is_dir() and (task_dir / "goal.md").is_file()
 
 
+def child_files(root: Path, name: str) -> list[Path]:
+    """Paths ``root/<subdir>/<name>`` that exist, sorted, or [] if the walk dies.
+
+    The one-level-deeper scan shared by jobs and the daemon watch: ``goal.md``
+    and ``job.toml`` always sit exactly one directory below their parent, so a
+    recursive walk is wasted. Best-effort like the daemon's watch: a parent
+    that is missing or unreadable counts as empty.
+    """
+    try:
+        return sorted(
+            d / name for d in root.iterdir() if d.is_dir() and (d / name).is_file()
+        )
+    except OSError:
+        return []
+
+
 def _tomllib():
     # tomllib is stdlib on 3.11+; fall back gracefully on 3.10.
     if sys.version_info >= (3, 11):
